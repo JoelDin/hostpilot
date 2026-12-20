@@ -48,6 +48,9 @@ engine_run() {
     local report=${ENGINE_REPORT_FN:-runner_report}
     if [[ $HP_JSON -eq 1 ]]; then
         runner_json
+    elif [[ $QUIET -eq 1 ]]; then
+        # --quiet (cron): only the hosts that failed or were unreachable, and the summary
+        runner_report "$HP_COLOR" 1
     else
         "$report" "$HP_COLOR"
     fi

@@ -404,4 +404,99 @@ test_tui_tag_members_text() {
     assert_contains "$OUT" "3 hosts: aaaaaaaa, bbbbbbb..."
 }
 
+# ---------------------------------------------------------------- review 2
+test_new_backup_never_reuses_a_lower_counter() {
+    require_core
+    local d
+    d="$(new_tmp)"
+    hp_src "d=$d"'
+        b=web_20261221-001840
+        printf "%s\n" "$(_backup_new_path "$d" "$b")"
+        : >"$d/$b.tar.gz"; printf "%s\n" "$(_backup_new_path "$d" "$b")"
+        : >"$d/${b}_1.tar.gz"; : >"$d/${b}_2.tar.gz"; : >"$d/${b}_3.tar.gz"
+        rm "$d/$b.tar.gz"          # retention removed the base
+        printf "%s\n" "$(_backup_new_path "$d" "$b")"
+        rm "$d/${b}_1.tar.gz" "$d/${b}_2.tar.gz"
+        printf "%s\n" "$(_backup_new_path "$d" "$b")"
+        : >"$d/${b}_9.tar.gz.part"  # a backup of this second still running
+        printf "%s\n" "$(_backup_new_path "$d" "$b")"'
+    assert_rc 0
+    local -a got
+    mapfile -t got <<<"$OUT"
+    assert_eq "$d/web_20261221-001840.tar.gz" "${got[0]}" "first backup of a second"
+    assert_eq "$d/web_20261221-001840_1.tar.gz" "${got[1]}" "second one"
+    assert_eq "$d/web_20261221-001840_4.tar.gz" "${got[2]}" "base deleted: highest counter + 1, never the base again"
+    assert_eq "$d/web_20261221-001840_4.tar.gz" "${got[3]}" "gaps below the highest counter are not reused"
+    assert_eq "$d/web_20261221-001840_10.tar.gz" "${got[4]}" "a partial archive reserves its counter"
+}
+
+test_quiet_prints_only_problems_and_summary() {
+    require_core
+    use_config "$(make_fixture)"
+    hp --dry-run reboot -t alpha,bravo -q
+    assert_rc 0
+    assert_eq "Summary: 2 would run (dry run, nothing was executed)" "$OUT" "all ok + --quiet: only the summary line"
+    hp run -t alpha --yes -q -- true
+    assert_rc 3
+    assert_match "$OUT" "alpha \\(127\\.0\\.0\\.1, linux\\) [^ ]+ UNREACHABLE"
+    assert_contains "$OUT" "Summary: 0 ok, 0 failed, 1 unreachable"
+    assert_not_contains "$OUT" "Log:"
+    hp --help
+    assert_contains "$OUT" "only for hosts that failed"
+}
+
+test_prune_dry_run_does_not_say_done() {
+    require_core
+    local d
+    d="$(make_fixture)"
+    use_config "$d"
+    fake_backup "$d/data" alpha alpha_20261220-100000
+    fake_backup "$d/data" alpha alpha_20261220-110000
+    hp backup prune --keep 1 --dry-run
+    assert_rc 0
+    assert_contains "$OUT" "would remove old backup alpha_20261220-100000"
+    assert_contains "$OUT" "[dry-run] nothing was deleted"
+    assert_not_contains "$OUT" "Prune done"
+    assert_file "$d/data/backups/alpha/alpha_20261220-100000.tar.gz"
+}
+
+test_init_respects_data_dir() {
+    require_core
+    local d
+    d="$(new_tmp)"
+    use_config "$d/cfg"
+    OUT="$(HOSTPILOT_DATA_DIR="$d/mydata" NO_COLOR=1 "$HOSTPILOT" init 2>&1 </dev/null)"
+    [[ -d "$d/mydata" ]] || _fail "HOSTPILOT_DATA_DIR was not created" "$OUT"
+    assert_no_file "$d/cfg/.xdg-data/hostpilot" "the default data dir must not be created"
+    # DATA_DIR from an existing hostpilot.conf
+    use_config "$d/cfg2"
+    mkdir -p "$d/cfg2"
+    printf 'DATA_DIR=%s\n' "$d/fromconf" >"$d/cfg2/hostpilot.conf"
+    hp init
+    [[ -d "$d/fromconf" ]] || _fail "DATA_DIR from hostpilot.conf was not created" "$OUT"
+    assert_no_file "$d/cfg2/.xdg-data/hostpilot"
+}
+
+test_windows_ssh_hint_names_the_real_menu_entry() {
+    require_core
+    local label
+    label="$(grep -o 'password "Set Windows password for this session"' "$REPO_DIR/lib/tui.sh")"
+    [[ -n "$label" ]] || _fail "menu entry 'Set Windows password for this session' not found in lib/tui.sh"
+    assert_contains "$(grep -n 'login refused. If this host uses a password' "$REPO_DIR/lib/runner.sh")" \
+        "Help & settings > Set Windows password for this session"
+    assert_contains "$(cat "$REPO_DIR/lib/tui.sh")" 'help "Help & settings"'
+}
+
+test_tui_host_pickers_align_long_addresses() {
+    require_core
+    local calls
+    calls="$(new_tmp)/calls"
+    hp_src "CALLS=$calls; $TUI_STUB"'
+        HOST_NAMES=(a b); declare -A HOST_ADDR=([a]=nonexistent.invalid [b]=10.0.0.1) HOST_OS=([a]=linux [b]=linux)
+        tui_pick_one T linux a'
+    assert_rc 0
+    assert_contains "$(cat "$calls")" "nonexistent.invalid  linux"
+    assert_contains "$(cat "$calls")" "10.0.0.1             linux"
+}
+
 run_tests

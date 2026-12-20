@@ -35,7 +35,9 @@ Global options:
   -n, --dry-run        show what would run on each host, change nothing
   -j, --parallel N     run on at most N hosts at the same time (default: PARALLEL)
   -c, --config DIR     use DIR instead of the default config directory
-  -q, --quiet          less output
+  -q, --quiet          for cron: no progress or log lines; per host output is shown
+                       only for hosts that failed or were unreachable, followed by the
+                       one-line summary (JSON output is unchanged)
       --json           JSON output (status, monitor, hosts list, backup list)
       --no-color       disable colors (also: NO_COLOR=1)
   -h, --help           help
@@ -446,7 +448,14 @@ cli_main() {
             cli_check_opts init ''
             config_defaults
             config_set_paths
-            CFG[DATA_DIR]="${XDG_DATA_HOME:-$HOME/.local/share}/hostpilot"
+            # DATA_DIR: $HOSTPILOT_DATA_DIR, else an existing hostpilot.conf, else the default
+            if [[ -n ${HOSTPILOT_DATA_DIR:-} ]]; then
+                CFG[DATA_DIR]=$HOSTPILOT_DATA_DIR
+            elif [[ -f $HP_CONF_FILE ]]; then
+                config_parse_file "$HP_CONF_FILE" >/dev/null 2>&1
+            fi
+            [[ -n ${CFG[DATA_DIR]} ]] || CFG[DATA_DIR]="${XDG_DATA_HOME:-$HOME/.local/share}/hostpilot"
+            CFG[DATA_DIR]=${CFG[DATA_DIR]/#\~/$HOME}
             config_init
             return ;;
         history | logs-local)
