@@ -1,5 +1,7 @@
 # hostpilot
 
+[![CI](https://github.com/JoelDin/hostpilot/actions/workflows/ci.yml/badge.svg)](https://github.com/JoelDin/hostpilot/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 **Agentless fleet management for Linux and Windows servers over plain SSH.**
 
 hostpilot is a small Bash tool for sysadmins and small IT teams. From one Linux machine it lets you check, monitor, update, reboot, back up and run commands on many servers at once. The servers can be Linux or Windows, and nothing is installed on them: they only need an SSH server.
