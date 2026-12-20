@@ -40,7 +40,7 @@ Every action runs on many hosts **in parallel** and ends with a per-host result 
 
 ## Requirements
 
-**On the admin machine (Linux):** `bash` 4.4+, `ssh`, `scp`, `timeout` (coreutils), `sha256sum`, `gzip`. You also need:
+**On the admin machine (Linux):** `bash` 4.4+, `ssh`, `scp`, `timeout`, `sha256sum`, `base64` (coreutils), `gzip` and `iconv` (glibc). You also need:
 
 - `dialog` (or `whiptail`) for the interactive menu
 - `sshpass`, only if your Windows servers log in with a password instead of keys
@@ -101,6 +101,8 @@ Run `hostpilot help COMMAND` for the options of each command.
 0 2 * * *  /usr/local/bin/hostpilot backup create -t tag:prod --yes --quiet
 ```
 
+With `--quiet`, a run where everything succeeds prints a single summary line, and a failing host prints its full output. The complete output always goes to the run log.
+
 ## Configuration
 
 `hostpilot init` creates two files, in `~/.config/hostpilot/` by default. Use `-c DIR` or `HOSTPILOT_CONFIG_DIR` to pick another folder.
@@ -139,9 +141,14 @@ make test-lab      # integration tests against the lab
 make lab-down
 ```
 
-GitHub Actions runs all of these on every push.
+GitHub Actions runs all of these on every push to `main` and on every pull request.
 
-**Honest limitations:** the Linux side is tested end to end in CI. The Windows scripts are syntax-checked, and the PowerShell bootstrap is tested with `pwsh`, but there is no real Windows Server in CI, so test on one of your own machines before relying on it. LVM snapshot backups were tested with mocked LVM tools, not real volumes.
+**Honest limitations:**
+
+- The Linux side is tested end to end in CI against real SSH servers. The lab containers have no systemd, so the systemd paths of `services` and `logs` are only tested by hand.
+- The Windows scripts are syntax-checked and the PowerShell bootstrap is tested with `pwsh`, but there is no real Windows Server in CI. Try it on one of your own machines before you rely on it.
+- LVM snapshot backups are not covered by the automated tests: they need real LVM volumes, which containers don't have. On hosts without LVM, `LVM_SNAPSHOT=auto` falls back to plain `tar`.
+- Pressing Ctrl-C stops hostpilot and logs the run as interrupted, but a command that has already started on a server keeps running there.
 
 ## Background
 
