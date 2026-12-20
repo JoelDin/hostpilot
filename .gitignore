@@ -1,0 +1,22 @@
+# Local configuration and secrets (create them with 'hostpilot init')
+/config/hostpilot.conf
+/config/hosts.conf
+/config/secrets
+secrets
+
+# Runtime data
+/data/
+*.log
+*.part
+
+# Test lab
+/tests/lab/.keys/
+/tests/lab/.data/
+/tests/lab/config/hostpilot.conf
+
+# Editors / OS
+*.swp
+*~
+.DS_Store
+.vscode/
+.idea/

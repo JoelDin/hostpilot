@@ -1,0 +1,22 @@
+# hostpilot inventory - one host per line, fields separated by '|'.
+#
+#   name | address | os | user | port | tags
+#
+# name     unique short name used on the command line (letters, digits, . _ -)
+# address  IP address or DNS name
+# os       linux or windows
+# user     SSH user (optional, default DEFAULT_LINUX_USER / DEFAULT_WINDOWS_USER)
+# port     SSH port (optional, default DEFAULT_PORT)
+# tags     comma separated labels (optional), select them with -t tag:NAME
+#
+# The 3-field format "name|address|os" of older versions still works.
+
+# The names all, linux and windows are reserved (they select groups of hosts).
+#
+# Add hosts with `hostpilot hosts add NAME ADDRESS linux|windows`, or uncomment and edit
+# the examples below:
+#
+# web01      | 192.168.56.10 | linux   | root          | 22 | web,prod
+# db01       | 192.168.56.20 | linux   |               |    | db,prod
+# win-ad01   | 192.168.56.30 | windows | Administrator |    | ad
+# win-app01  | 192.168.56.40 | windows |               |    | web

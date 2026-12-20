@@ -1,0 +1,50 @@
+# hostpilot settings
+#
+# Plain KEY=VALUE lines. This file is parsed, never executed: only the keys below are
+# read. Every key can be overridden with an environment variable named HOSTPILOT_<KEY>
+# (for example HOSTPILOT_PARALLEL=16).
+
+# SSH user used when a host in hosts.conf has no user column.
+# Linux users other than root need passwordless sudo for reboot, updates, services
+# start/stop/restart, backups and restores (hostpilot runs those with 'sudo -n').
+DEFAULT_LINUX_USER=root
+DEFAULT_WINDOWS_USER=Administrator
+
+# SSH port used when a host has no port column.
+DEFAULT_PORT=22
+
+# Seconds to wait for a host to answer (reachability check and SSH connect).
+SSH_CONNECT_TIMEOUT=5
+
+# Private key to log in with (empty = ssh defaults: ~/.ssh/id_ed25519, ssh-agent, ...).
+SSH_KEY=
+
+# known_hosts file to use (empty = ~/.ssh/known_hosts).
+SSH_KNOWN_HOSTS=
+
+# Host key checking: accept-new (trust on first use, then verify - recommended),
+# yes (key must already be in known_hosts) or no (never verify: only for throwaway labs).
+STRICT_HOST_KEYS=accept-new
+
+# Maximum number of hosts handled at the same time.
+PARALLEL=8
+
+# Where run logs and backups are stored (empty = ~/.local/share/hostpilot).
+DATA_DIR=
+
+# What to back up. Linux: space separated absolute paths.
+LINUX_BACKUP_PATHS="/etc /home /var/www"
+# Windows: ';' separated paths.
+WINDOWS_BACKUP_PATHS="C:\Users\Administrator\Documents;C:\inetpub"
+
+# Keep the newest N backups per host, older ones are deleted after each backup (0 = keep all).
+BACKUP_RETENTION=7
+
+# Linux backups: take a consistent LVM snapshot of the root volume first.
+# auto = use LVM when / is on LVM and the volume group has free space, otherwise plain tar
+# yes  = require LVM (fail if not possible)    no = always plain tar of the live files
+LVM_SNAPSHOT=auto
+LVM_SNAPSHOT_SIZE=1G
+
+# Default number of log entries shown by 'hostpilot logs'.
+LOG_LINES=100
