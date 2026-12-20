@@ -174,6 +174,33 @@ _backup_retention() {
 
 # ------------------------------------------------------------------ create
 
+# Path for a new archive of the backup named BASE (<host>_<YYYYmmdd-HHMMSS>) in DIR.
+# The first backup of a second gets BASE, the next ones BASE_N with N = highest counter of
+# that second + 1 (the base counts as 0, even when retention already removed it), so a new
+# backup always sorts after every existing one and retention never removes it.
+# _backup_new_path DIR BASE
+_backup_new_path() {
+    local dir=$1 base=$2 f b n max=-1
+    for f in "$dir/$base".tar.gz* "$dir/${base}"_*.tar.gz*; do
+        [[ -e $f ]] || continue
+        b=${f##*/}
+        b=${b%%.tar.gz*}
+        if [[ $b == "$base" ]]; then
+            n=0
+        elif [[ ${b#"${base}"_} =~ ^[0-9]+$ ]]; then
+            n=$((10#${b#"${base}"_}))
+        else
+            continue
+        fi
+        ((n > max)) && max=$n
+    done
+    if ((max < 0)); then
+        printf '%s/%s.tar.gz' "$dir" "$base"
+    else
+        printf '%s/%s_%d.tar.gz' "$dir" "$base" $((max + 1))
+    fi
+}
+
 _ph_backup_create() {
     local h=$1 dir base file part errf rc method='' paths line
     dir="$(backup_root)/$h"
@@ -196,10 +223,11 @@ _ph_backup_create() {
     fi
     mkdir -p "$dir" || { printf 'cannot create %s\n' "$dir"; return 1; }
     chmod 700 "$(backup_root)" "$dir" 2>/dev/null
-    file="$dir/$base.tar.gz"
-    local i=1
-    while [[ -e $file ]]; do file="$dir/${base}_$i.tar.gz"; i=$((i + 1)); done
+    file=$(_backup_new_path "$dir" "$base")
     part="$file.part"
+    # an interrupted run (Ctrl-C) removes the partial archive
+    runner_cleanup_on_interrupt "$part"
+    : >"$part"
     errf="$RUN_DIR/$h.backup-stderr"
 
     if [[ ${HOST_OS[$h]} == windows ]]; then
@@ -338,7 +366,7 @@ backup_verify() {
     for f in "${files[@]}"; do
         n=$((n + 1))
         if reason=$(backup_check_file "$f"); then
-            printf '%sOK%s      %s\n' "$C_GREEN" "$C_RESET" "$(backup_id "$f")"
+            [[ $QUIET -eq 1 ]] || printf '%sOK%s      %s\n' "$C_GREEN" "$C_RESET" "$(backup_id "$f")"
             printf 'OK      %s\n' "$f" | log_write
             [[ $DRY_RUN -eq 1 ]] || { backup_meta_set "$f" verified yes; backup_meta_set "$f" verified_at "$(hp_iso_now)"; }
         else
@@ -522,6 +550,10 @@ backup_prune() {
         [[ -n $out ]] && { printf '%s\n' "$out"; printf '%s\n' "$out" | log_write; }
     done
     log_end "pruned" 0
-    msg "Prune done (keeping $keep per host)."
+    if [[ $DRY_RUN -eq 1 ]]; then
+        msg "[dry-run] nothing was deleted (would keep $keep per host)."
+    else
+        msg "Prune done (keeping $keep per host)."
+    fi
     return 0
 }

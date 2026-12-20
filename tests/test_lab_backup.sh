@@ -211,6 +211,37 @@ test_backup_same_second_order() {
     assert_eq "$newest" "$(bid "$(archives ubuntu)")" "prune keeps the newest"
 }
 
+test_interrupted_backup_leaves_no_part_file() {
+    require_lab
+    fresh_data
+    # review 2: Ctrl-C during a (large) backup must not leave a partial .part archive
+    HOSTPILOT_LINUX_BACKUP_PATHS=/usr NO_COLOR=1 timeout --preserve-status -s INT 2 \
+        "$HOSTPILOT" backup create -t ubuntu --yes </dev/null >/dev/null 2>&1
+    RC=$?
+    assert_rc 130 "interrupted backup"
+    local left
+    left="$(find "$DATA/backups" -name '*.part' 2>/dev/null)"
+    [[ -z "$left" ]] || _fail "partial archive left behind: $left"
+    [[ -z "$(find "$DATA/backups" -name '*.tar.gz' 2>/dev/null)" ]] || _fail "an interrupted backup was saved"
+    assert_contains "$(tail -n 1 "$DATA/logs/audit.log")" "result=interrupted"
+}
+
+test_retention_keeps_the_backup_just_made() {
+    require_lab
+    fresh_data
+    # review 2: with retention 1, fast backups of one host used to reuse the base name
+    # (counter 0) after retention deleted it, and then deleted the new backup at once.
+    local i out
+    for i in 1 2 3 4; do
+        out="$(HOSTPILOT_BACKUP_RETENTION=1 NO_COLOR=1 "$HOSTPILOT" backup create -t ubuntu --yes </dev/null 2>&1)"
+        local saved
+        saved="$(sed -n 's/^Backup saved: \([^ ]*\) .*/\1/p' <<<"$out")"
+        [[ -n "$saved" ]] || { _fail "backup #$i not saved" "$out"; continue; }
+        assert_file "$saved" "backup #$i must survive its own retention run"
+        assert_eq "$(bid "$saved")" "$(bid "$(archives ubuntu)")" "backup #$i is the only one kept"
+    done
+}
+
 test_backup_dry_run() {
     require_lab
     fresh_data

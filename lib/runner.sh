@@ -90,12 +90,31 @@ _runner_start() {
 
 # Ctrl-C / kill while hosts run: stop the jobs, close the run log with an audit line
 # (result=interrupted), then exit (the EXIT trap removes temp files).
+# A per-host job can register a local file to delete if the run is interrupted
+# (e.g. a partial backup archive): runner_cleanup_on_interrupt PATH
+runner_cleanup_on_interrupt() {
+    [[ -n $RUN_DIR && -d $RUN_DIR ]] && printf '%s\n' "$1" >>"$RUN_DIR/interrupt-cleanup"
+    return 0
+}
+
 _runner_interrupted() {
-    local code=$1
-    # shellcheck disable=SC2046  # one pid per word
-    kill $(jobs -p) 2>/dev/null
+    local code=$1 p f i
+    # stop the jobs and their children (ssh, scp)
+    for p in $(jobs -p); do
+        pkill -TERM -P "$p" 2>/dev/null
+        kill "$p" 2>/dev/null
+    done
+    for ((i = 0; i < 20; i++)); do
+        [[ -z $(jobs -pr) ]] && break
+        sleep 0.1
+    done
+    if [[ -f $RUN_DIR/interrupt-cleanup ]]; then
+        while IFS= read -r f; do
+            [[ -n $f ]] && rm -f -- "$f"
+        done <"$RUN_DIR/interrupt-cleanup"
+    fi
     printf '\n' >&2
-    err "interrupted; the run was stopped (exit $code)"
+    err "interrupted; the run was stopped (exit $code). Commands already started on the hosts may still be running there."
     if declare -F log_end >/dev/null && [[ -n ${HP_LOG_ACTION:-} ]]; then
         log_end interrupted "$code"
     fi
@@ -175,7 +194,7 @@ _runner_ssh_hint() {
     done
     if [[ $text == *"Permission denied"* ]]; then
         if [[ ${HOST_OS[$h]} == windows ]]; then
-            printf 'hint: login refused. If this host uses a password, set it in the menu (Settings > Windows password) or in HOSTPILOT_WINDOWS_PASSWORD; for keys see %s\n' "$(hp_doc_path windows-setup.md)"
+            printf 'hint: login refused. If this host uses a password, set it in the menu (Help & settings > Set Windows password for this session) or in HOSTPILOT_WINDOWS_PASSWORD; for keys see %s\n' "$(hp_doc_path windows-setup.md)"
         else
             printf 'hint: login refused for user %s. Install your SSH key on the host (section 4 of %s)\n' "${HOST_USER[$h]}" "$(hp_doc_path linux-setup.md)"
         fi
