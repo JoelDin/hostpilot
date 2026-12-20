@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# hostpilot - agentless fleet management for Linux and Windows servers over SSH.
+#
+#   hostpilot            interactive menu
+#   hostpilot --help     command line usage
+#
+# Works when called through a symlink (e.g. /usr/local/bin/hostpilot).
+
+if [ -z "${BASH_VERSION:-}" ]; then
+    echo "hostpilot must be run with bash" >&2
+    exit 1
+fi
+
+HP_ROOT=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+
+# shellcheck source=lib/common.sh
+source "$HP_ROOT/lib/common.sh"
+hp_check_bash
+# shellcheck source=lib/config.sh
+source "$HP_ROOT/lib/config.sh"
+# shellcheck source=lib/transport.sh
+source "$HP_ROOT/lib/transport.sh"
+# shellcheck source=lib/runner.sh
+source "$HP_ROOT/lib/runner.sh"
+# shellcheck source=lib/log.sh
+source "$HP_ROOT/lib/log.sh"
+# shellcheck source=lib/actions.sh
+source "$HP_ROOT/lib/actions.sh"
+# shellcheck source=lib/backup.sh
+source "$HP_ROOT/lib/backup.sh"
+# shellcheck source=lib/tui.sh
+source "$HP_ROOT/lib/tui.sh"
+# shellcheck source=lib/cli.sh
+source "$HP_ROOT/lib/cli.sh"
+
+umask 077
+trap hp_cleanup EXIT
+# Make sure the EXIT trap (temp file cleanup) also runs on Ctrl-C / kill / hangup.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+# Allow sourcing for tests: HOSTPILOT_SOURCE_ONLY=1 source ./hostpilot
+if [[ ${HOSTPILOT_SOURCE_ONLY:-0} == 1 ]]; then
+    # shellcheck disable=SC2317  # exit is only reached when executed instead of sourced
+    return 0 2>/dev/null || exit 0
+fi
+
+cli_main "$@"
+exit $?

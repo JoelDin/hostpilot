@@ -1,0 +1,334 @@
+# shellcheck shell=bash disable=SC2034  # globals are shared between the lib/*.sh files
+# hostpilot - parallel runner: fan an action out over hosts, collect results, report.
+#
+# run_on_hosts FN HOST...
+#   * probes all hosts (TCP to the SSH port, in parallel) unless RUN_NO_PROBE=1 or DRY_RUN=1,
+#   * runs "FN HOST" for every reachable host as a background job, at most PARALLEL at a time,
+#     stdout -> $RUN_DIR/HOST.out, stderr -> same file (or HOST.err when RUN_SPLIT_STDERR=1),
+#     exit code -> $RUN_DIR/HOST.rc
+#   * a per-host function can call runner_mark_unreachable HOST to be counted as unreachable.
+# Then runner_report prints per-host sections + summary and runner_exit_code gives
+# 0 all ok / 1 something failed / 3 nothing reachable.
+
+RUN_DIR=''
+RUN_HOSTS=()
+RUN_NO_PROBE=${RUN_NO_PROBE:-0}
+RUN_SPLIT_STDERR=${RUN_SPLIT_STDERR:-0}
+RUN_LIVE=${RUN_LIVE:-1}      # 0: no live per-host lines (e.g. the quick status table)
+RUN_OK=0 RUN_FAILED=0 RUN_UNREACH=0
+declare -A RUN_STATE=() RUN_RC=() _RUN_SHOWN=()
+_RUN_DONE=0
+
+runner_mark_unreachable() { : >"$RUN_DIR/$1.unreachable"; }
+
+_runner_progress() {
+    local done_n=$1 total=$2
+    [[ -n ${HP_PROGRESS_FD:-} ]] || return 0
+    local pct=100
+    ((total > 0)) && pct=$((done_n * 100 / total))
+    printf 'XXX\n%d\nFinished %d of %d host(s)...\nXXX\n' "$pct" "$done_n" "$total" 1>&"$HP_PROGRESS_FD"
+    return 0
+}
+
+# Live progress on the terminal: one line per finished host on stderr, e.g.
+#   [2/5] web01 OK (3.2s)
+# Only when stderr is a terminal (HOSTPILOT_PROGRESS=1 forces it, =0 disables it), never in
+# the TUI (it has its own gauge) and never with --quiet.
+_runner_live_on() {
+    [[ $RUN_LIVE -eq 1 && $QUIET -ne 1 && -z ${HP_PROGRESS_FD:-} ]] || return 1
+    case ${HOSTPILOT_PROGRESS:-auto} in
+        1) return 0 ;;
+        0) return 1 ;;
+        *) [[ -t 2 ]] ;;
+    esac
+}
+
+# Print a line for every host that finished since the last call.
+_runner_live() {
+    local total=${#RUN_HOSTS[@]} h rc label ms c='' r='' t
+    _runner_live_on || return 0
+    ((total > 1)) || return 0
+    for h in "${RUN_HOSTS[@]}"; do
+        [[ -n ${_RUN_SHOWN[$h]+x} || ! -e $RUN_DIR/$h.rc ]] && continue
+        _RUN_SHOWN[$h]=1
+        _RUN_DONE=$((_RUN_DONE + 1))
+        rc=$(cat "$RUN_DIR/$h.rc" 2>/dev/null)
+        hp_is_int "$rc" || rc=1
+        if [[ -e $RUN_DIR/$h.unreachable ]]; then
+            label=UNREACHABLE c=$C_YELLOW
+        elif ((rc == 0)); then
+            if [[ $DRY_RUN -eq 1 ]]; then label=DRY-RUN c=$C_BLUE; else label=OK c=$C_GREEN; fi
+        else
+            label="FAILED (exit $rc)" c=$C_RED
+            ((rc == 255)) && label="FAILED (ssh error 255)"
+        fi
+        [[ -n $c ]] && r=$C_RESET
+        t=''
+        ms=$(cat "$RUN_DIR/$h.ms" 2>/dev/null)
+        hp_is_int "$ms" && t=$(printf ' (%d.%ds)' $((ms / 1000)) $(((ms % 1000) / 100)))
+        printf '  [%d/%d] %s %s%s%s%s\n' "$_RUN_DONE" "$total" "$h" "$c" "$label" "$r" "$t" >&2
+    done
+    return 0
+}
+
+# Run "FN HOST" in the background with output, exit code and duration in RUN_DIR.
+_runner_start() {
+    local fn=$1 h=$2
+    {
+        local t0 rc
+        t0=$(hp_now_ms)
+        if [[ $RUN_SPLIT_STDERR -eq 1 ]]; then
+            "$fn" "$h" </dev/null >"$RUN_DIR/$h.out" 2>"$RUN_DIR/$h.err"
+        else
+            "$fn" "$h" </dev/null >"$RUN_DIR/$h.out" 2>&1
+        fi
+        rc=$?
+        printf '%d\n' $(($(hp_now_ms) - t0)) >"$RUN_DIR/$h.ms"
+        printf '%d\n' "$rc" >"$RUN_DIR/$h.rc"
+    } &
+}
+
+# Ctrl-C / kill while hosts run: stop the jobs, close the run log with an audit line
+# (result=interrupted), then exit (the EXIT trap removes temp files).
+_runner_interrupted() {
+    local code=$1
+    # shellcheck disable=SC2046  # one pid per word
+    kill $(jobs -p) 2>/dev/null
+    printf '\n' >&2
+    err "interrupted; the run was stopped (exit $code)"
+    if declare -F log_end >/dev/null && [[ -n ${HP_LOG_ACTION:-} ]]; then
+        log_end interrupted "$code"
+    fi
+    exit "$code"
+}
+
+_runner_count_done() {
+    local n=0 h
+    for h in "${RUN_HOSTS[@]}"; do
+        [[ -e $RUN_DIR/$h.rc ]] && n=$((n + 1))
+    done
+    printf '%d' "$n"
+}
+
+run_on_hosts() {
+    local fn=$1
+    shift
+    local h running=0 total=$# limit=${CFG[PARALLEL]:-8}
+    local -a todo=()
+    RUN_HOSTS=("$@")
+    RUN_STATE=() RUN_RC=() _RUN_SHOWN=()
+    RUN_OK=0 RUN_FAILED=0 RUN_UNREACH=0 _RUN_DONE=0
+    hp_mktemp_dir RUN_DIR || { err "cannot create a temporary directory"; return 1; }
+
+    # Ctrl-C / TERM: stop the jobs we started, log the interruption, exit.
+    trap '_runner_interrupted 130' INT
+    trap '_runner_interrupted 143' TERM
+
+    _runner_progress 0 "$total"
+    if [[ $RUN_NO_PROBE -eq 1 || $DRY_RUN -eq 1 ]]; then
+        todo=("$@")
+    else
+        probe_hosts "$@"
+        for h in "$@"; do
+            if [[ ${REACH[$h]} == 1 ]]; then
+                todo+=("$h")
+            else
+                hp_unreach_msg "$h" "${REACH_WHY[$h]:-}" >"$RUN_DIR/$h.out"
+                : >"$RUN_DIR/$h.unreachable"
+                printf '255\n' >"$RUN_DIR/$h.rc"
+            fi
+        done
+        _runner_progress "$(_runner_count_done)" "$total"
+        _runner_live
+    fi
+
+    for h in "${todo[@]}"; do
+        _runner_start "$fn" "$h"
+        running=$((running + 1))
+        if ((running >= limit)); then
+            wait -n
+            running=$((running - 1))
+            _runner_progress "$(_runner_count_done)" "$total"
+            _runner_live
+        fi
+    done
+    while ((running > 0)); do
+        wait -n
+        running=$((running - 1))
+        _runner_progress "$(_runner_count_done)" "$total"
+        _runner_live
+    done
+    wait
+    _runner_live
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    _runner_progress "$total" "$total"
+    _runner_collect
+    return 0
+}
+
+# Hints for an ssh failure (exit 255), appended to the host's output.
+_runner_ssh_hint() {
+    local h=$1 text='' f
+    for f in "$RUN_DIR/$h.err" "$RUN_DIR/$h.out"; do
+        [[ -s $f ]] && text+=$(tr -d '\r' <"$f")
+    done
+    if [[ $text == *"Permission denied"* ]]; then
+        if [[ ${HOST_OS[$h]} == windows ]]; then
+            printf 'hint: login refused. If this host uses a password, set it in the menu (Settings > Windows password) or in HOSTPILOT_WINDOWS_PASSWORD; for keys see %s\n' "$(hp_doc_path windows-setup.md)"
+        else
+            printf 'hint: login refused for user %s. Install your SSH key on the host (section 4 of %s)\n' "${HOST_USER[$h]}" "$(hp_doc_path linux-setup.md)"
+        fi
+    elif [[ $text == *"Host key verification failed"* || $text == *"REMOTE HOST IDENTIFICATION HAS CHANGED"* ]]; then
+        printf 'hint: the host key changed or is unknown (STRICT_HOST_KEYS=%s). Check it, then: ssh-keygen -R %s\n' "${CFG[STRICT_HOST_KEYS]}" "${HOST_ADDR[$h]}"
+    else
+        [[ -z ${text//[[:space:]]/} ]] &&
+            printf 'SSH connection failed: no SSH server on that port, or it closed the connection.\n'
+        printf 'hint: debug with: ssh -v -p %s %s@%s\n' "${HOST_PORT[$h]}" "${HOST_USER[$h]}" "${HOST_ADDR[$h]}"
+    fi
+}
+
+_runner_collect() {
+    local h rc
+    RUN_OK=0 RUN_FAILED=0 RUN_UNREACH=0
+    for h in "${RUN_HOSTS[@]}"; do
+        rc=$(cat "$RUN_DIR/$h.rc" 2>/dev/null)
+        hp_is_int "$rc" || rc=1
+        RUN_RC[$h]=$rc
+        if ((rc == 255)) && [[ ! -e $RUN_DIR/$h.unreachable && $DRY_RUN -ne 1 ]]; then
+            _runner_ssh_hint "$h" >>"$RUN_DIR/$h.out"
+        fi
+        if [[ -e $RUN_DIR/$h.unreachable ]]; then
+            RUN_STATE[$h]=UNREACHABLE
+            RUN_UNREACH=$((RUN_UNREACH + 1))
+        elif ((rc == 0)); then
+            if [[ $DRY_RUN -eq 1 ]]; then RUN_STATE[$h]=DRY-RUN; else RUN_STATE[$h]=OK; fi
+            RUN_OK=$((RUN_OK + 1))
+        else
+            RUN_STATE[$h]=FAILED
+            RUN_FAILED=$((RUN_FAILED + 1))
+        fi
+    done
+}
+
+# runner_summary [COLOR 0|1]: "3 ok, 1 failed, 0 unreachable" (counts colored only when > 0)
+runner_summary() {
+    local color=${1:-0} okc='' fc='' uc='' r=''
+    if ((color)); then
+        r=$C_RESET
+        ((RUN_OK)) && okc=$C_GREEN
+        ((RUN_FAILED)) && fc=$C_RED
+        ((RUN_UNREACH)) && uc=$C_YELLOW
+    fi
+    if [[ $DRY_RUN -eq 1 ]]; then
+        printf '%s%d would run%s (dry run, nothing was executed)' "$okc" "$RUN_OK" "${okc:+$r}"
+        ((RUN_FAILED)) && printf ', %s%d failed%s' "$fc" "$RUN_FAILED" "${fc:+$r}"
+        return 0
+    fi
+    printf '%s%d ok%s, %s%d failed%s, %s%d unreachable%s' "$okc" "$RUN_OK" "${okc:+$r}" \
+        "$fc" "$RUN_FAILED" "${fc:+$r}" "$uc" "$RUN_UNREACH" "${uc:+$r}"
+}
+
+runner_exit_code() {
+    local total=${#RUN_HOSTS[@]}
+    if ((total > 0 && RUN_UNREACH == total)); then
+        return 3
+    elif ((RUN_FAILED > 0 || RUN_UNREACH > 0)); then
+        return 1
+    fi
+    return 0
+}
+
+# One-line header for a host section.
+runner_header() {
+    local h=$1 state=$2 color=${3:-0} rc=${RUN_RC[$1]:-} line='--' label c='' r=''
+    hp_utf8 && line='──'
+    case $state in
+        OK) label=OK; ((color)) && c=$C_GREEN ;;
+        DRY-RUN) label=DRY-RUN; ((color)) && c=$C_BLUE ;;
+        FAILED)
+            label="FAILED (exit $rc)"
+            ((rc == 255)) && label="FAILED (ssh error 255)"
+            ((rc == 3)) && label="UNSUPPORTED (exit 3)"
+            ((color)) && c=$C_RED ;;
+        UNREACHABLE) label=UNREACHABLE; ((color)) && c=$C_YELLOW ;;
+        *) label=$state ;;
+    esac
+    ((color)) && r=$C_RESET
+    printf '%s%s %s (%s, %s) %s %s %s%s\n' "$c" "$line" "$h" "${HOST_ADDR[$h]}" "${HOST_OS[$h]}" "$line" "$label" "$line" "$r"
+}
+
+# runner_report [COLOR 0|1] [ONLY_PROBLEMS 0|1]
+runner_report() {
+    local color=${1:-$HP_COLOR} only_bad=${2:-0} h out
+    for h in "${RUN_HOSTS[@]}"; do
+        if ((only_bad)) && [[ ${RUN_STATE[$h]} == OK || ${RUN_STATE[$h]} == DRY-RUN ]]; then
+            continue
+        fi
+        runner_header "$h" "${RUN_STATE[$h]}" "$color"
+        for out in "$RUN_DIR/$h.out" "$RUN_DIR/$h.err"; do
+            [[ -s $out ]] || continue
+            # strip CR (Windows) and make sure the section ends with a newline
+            tr -d '\r' <"$out"
+            [[ $(tail -c1 "$out" | od -An -tx1 | tr -d ' ') != 0a ]] && printf '\n'
+        done
+        printf '\n'
+    done
+    if ((color)); then
+        printf '%sSummary:%s %s\n' "$C_BOLD" "$C_RESET" "$(runner_summary 1)"
+    else
+        printf 'Summary: %s\n' "$(runner_summary)"
+    fi
+}
+
+# Extract the JSON object a remote script printed (last line starting with '{').
+runner_host_json() {
+    local h=$1 line found=''
+    [[ -f $RUN_DIR/$h.out ]] || return 1
+    while IFS= read -r line; do
+        line=${line%$'\r'}
+        line=$(hp_trim "$line")
+        [[ ${line:0:1} == '{' && ${line: -1} == '}' ]] && found=$line
+    done <"$RUN_DIR/$h.out"
+    [[ -n $found ]] || return 1
+    printf '%s' "$found"
+}
+
+# The most useful error line of a host's output, for JSON: the first non-empty line of
+# stderr (else stdout), skipping PowerShell position noise ("At line:1 char:1", "+ ...").
+_runner_error_line() {
+    local h=$1 f line
+    for f in "$RUN_DIR/$h.err" "$RUN_DIR/$h.out"; do
+        [[ -s $f ]] || continue
+        while IFS= read -r line; do
+            line=$(hp_trim "${line%$'\r'}")
+            [[ -z $line || $line == "At line:"* || $line == "At "*":"*" char:"* || $line == "+ "* || $line == "+" ]] && continue
+            printf '%s' "$line"
+            return 0
+        done <"$f"
+    done
+}
+
+# JSON array: [{"host":..,"address":..,"os":..,"ok":bool,"data":{..}|null[,"error":".."]}]
+runner_json() {
+    local h data first=1 state
+    printf '['
+    for h in "${RUN_HOSTS[@]}"; do
+        ((first)) || printf ','
+        first=0
+        state=${RUN_STATE[$h]}
+        printf '{"host":%s,"address":%s,"os":%s,' "$(hp_json_str "$h")" "$(hp_json_str "${HOST_ADDR[$h]}")" "$(hp_json_str "${HOST_OS[$h]}")"
+        if [[ $state == UNREACHABLE ]]; then
+            printf '"ok":false,"data":null,"error":"unreachable"}'
+        elif [[ $state == OK ]] && data=$(runner_host_json "$h"); then
+            printf '"ok":true,"data":%s}' "$data"
+        elif [[ $state == OK ]]; then
+            printf '"ok":false,"data":null,"error":%s}' "$(hp_json_str "remote script returned no JSON: $(_runner_error_line "$h")")"
+        elif [[ $state == DRY-RUN ]]; then
+            printf '"ok":true,"data":null,"dry_run":true}'
+        else
+            printf '"ok":false,"data":null,"exit_code":%d,"error":%s}' "${RUN_RC[$h]}" "$(hp_json_str "$(_runner_error_line "$h")")"
+        fi
+    done
+    printf ']\n'
+}
