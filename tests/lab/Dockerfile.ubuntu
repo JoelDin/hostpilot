@@ -1,0 +1,16 @@
+# hostpilot test lab: Ubuntu 24.04 SSH target.
+# No systemd: sshd runs in the foreground as PID 1's child (see entrypoint.sh).
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      openssh-server sudo bash tar gzip procps iproute2 util-linux coreutils ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /run/sshd
+
+COPY entrypoint.sh /usr/local/sbin/lab-entrypoint
+RUN chmod 755 /usr/local/sbin/lab-entrypoint && /usr/local/sbin/lab-entrypoint --build
+
+EXPOSE 22
+CMD ["/usr/local/sbin/lab-entrypoint"]

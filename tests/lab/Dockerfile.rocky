@@ -1,0 +1,15 @@
+# hostpilot test lab: Rocky Linux 9 SSH target.
+# No systemd: sshd runs in the foreground (see entrypoint.sh).
+ARG BASE_IMAGE=rockylinux/rockylinux:9
+FROM ${BASE_IMAGE}
+
+RUN dnf -y install --setopt=install_weak_deps=False \
+      openssh-server sudo bash tar gzip procps-ng iproute hostname util-linux findutils \
+ && dnf clean all \
+ && rm -rf /var/cache/dnf
+
+COPY entrypoint.sh /usr/local/sbin/lab-entrypoint
+RUN chmod 755 /usr/local/sbin/lab-entrypoint && /usr/local/sbin/lab-entrypoint --build
+
+EXPOSE 22
+CMD ["/usr/local/sbin/lab-entrypoint"]
