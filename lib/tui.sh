@@ -285,10 +285,11 @@ _tui_pick_hosts() {
             pick)
                 tui_probe
                 items=()
+                _name_addr_widths "${HOST_NAMES[@]}"
                 for h in "${HOST_NAMES[@]}"; do
                     [[ $os == any || ${HOST_OS[$h]} == "$os" ]] || continue
                     if [[ ${TUI_REACH[$h]} == 1 ]]; then state=online; else state=OFFLINE; fi
-                    items+=("$h" "$(printf '%-16s %-8s %s' "${HOST_ADDR[$h]}" "${HOST_OS[$h]}" "$state")" off)
+                    items+=("$h" "$(printf '%-*s  %-8s %s' "$_W_ADDR" "${HOST_ADDR[$h]}" "${HOST_OS[$h]}" "$state")" off)
                 done
                 local sel
                 sel=$(tui_list --checklist "$title" "Space selects, Enter confirms:" "${items[@]}") || continue
@@ -307,11 +308,12 @@ _tui_pick_hosts() {
 tui_pick_one() {
     local title=$1 os=${2:-any} def=${3:-} h st
     local -a items=()
+    _name_addr_widths "${HOST_NAMES[@]}"
     for h in "${HOST_NAMES[@]}"; do
         [[ $os == any || ${HOST_OS[$h]} == "$os" ]] || continue
         st=off
         [[ $h == "$def" ]] && st=on
-        items+=("$h" "$(printf '%-16s %s' "${HOST_ADDR[$h]}" "${HOST_OS[$h]}")" "$st")
+        items+=("$h" "$(printf '%-*s  %s' "$_W_ADDR" "${HOST_ADDR[$h]}" "${HOST_OS[$h]}")" "$st")
     done
     ((${#items[@]})) || { tui_msg "$title" "No suitable host in the inventory."; return 1; }
     tui_list --radiolist "$title" "Select the host:" "${items[@]}"
