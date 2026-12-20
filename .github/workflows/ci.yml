@@ -56,7 +56,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Start lab
         run: tests/lab/lab.sh up
+      - name: Check that pwsh is available (Windows bootstrap tests)
+        run: pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
       - name: Run integration tests
+        env:
+          # the Windows bootstrap tests must run, not skip, in CI
+          HOSTPILOT_REQUIRE_PWSH: "1"
         run: tests/run.sh lab
       - name: Lab container logs
         if: failure()
