@@ -2,7 +2,7 @@
 # hostpilot - common helpers: output, colors, dependency checks, small utilities.
 # Sourced by the hostpilot entrypoint; do not execute directly.
 
-HP_VERSION="1.0.0"
+HP_VERSION="1.1.0"
 
 # Global runtime flags (set by the CLI / TUI, read by the engine).
 ASSUME_YES=${ASSUME_YES:-0}   # skip confirmations

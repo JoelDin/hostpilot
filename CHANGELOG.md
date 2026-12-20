@@ -4,7 +4,7 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.1.0] - 2026-12-21
 
 ### Fixed
 - `run -- PROGRAM ARG...` with several arguments no longer re-joins and re-splits them:
@@ -32,6 +32,15 @@ uses [Semantic Versioning](https://semver.org/).
 - Docs: Windows Server 2016 has no built-in OpenSSH Server or `tar.exe` (now documented as
   not covered); the guides are installed to `share/doc/hostpilot` and hints point to them.
 - Test suite: temporary directories and helper listeners are no longer leaked.
+- A new backup never reuses a lower same-second counter (highest existing + 1), so
+  retention can no longer delete the backup it has just saved.
+- Ctrl-C during a backup removes the partial `.part` archive.
+- `backup prune --dry-run` ends with "nothing was deleted" instead of "Prune done".
+- `init` creates the data directory given by `HOSTPILOT_DATA_DIR` or `DATA_DIR` in an
+  existing `hostpilot.conf` instead of the default one.
+- The Windows login hint names the real menu entry
+  (Help & settings > Set Windows password for this session).
+- CI runs the Windows bootstrap tests with the runner's `pwsh` (they used to be skipped).
 
 ### Added
 - The interactive menu offers the Windows password (memory only, once per session) when
@@ -45,6 +54,10 @@ uses [Semantic Versioning](https://semver.org/).
 - Target typos get a suggestion (`-t lab` -> "did you mean tag:lab?").
 
 ### Changed
+- `--quiet` is meant for cron: hosts that succeeded print nothing; only failed or
+  unreachable hosts are shown, followed by the one-line summary.
+- The interrupt message says that commands already started on the hosts may still run.
+- The menu's host pickers size the address column to the longest address.
 - Tables (status, dashboard, hosts list, backup list) size their columns to the content.
 - Dry-run summaries say "N would run"; summary counts are colored only when non-zero.
 - JSON errors carry the first meaningful error line instead of the last one.
