@@ -4,6 +4,14 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- TUI: result boxes are sized to their content instead of always filling the screen.
+- TUI: menus and host pickers no longer show empty rows below the last item.
+- TUI: the header and the backups menu show paths relative to `~`.
+- README: screenshots of the terminal UI and the CLI.
+
 ## [1.1.0] - 2026-12-21
 
 ### Fixed

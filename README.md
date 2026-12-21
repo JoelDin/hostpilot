@@ -11,17 +11,9 @@ It has two front-ends over the same engine:
 - an **interactive terminal menu** (`hostpilot`), for day-to-day work
 - a **scriptable CLI** (`hostpilot status`, `hostpilot backup create ...`) with exit codes and JSON output, for cron jobs, CI and scripts
 
-```
- ┌───────────────────────────── Dashboard - health of all hosts ─────────────────────────────────┐
- │ NAME       ADDRESS        OS       STATE    CPU%   MEM%  DISK% UPTIME      REBOOT  FAILED-SVC │
- │ web01      192.168.56.10  linux    online    7.4   65.8   80.6 12d 4h 2m   no      0          │
- │ db01       192.168.56.20  linux    online   31.0   88.1   61.2 12d 4h 1m   yes     0          │
- │ win-ad01   192.168.56.30  windows  online    3.2   54.0   40.3 3d 2h 10m   no      0          │
- │ win-app01  192.168.56.40  windows  offline     -      -      - -           -       -          │
- │                                                                                               │
- │ Summary: 3 ok, 0 failed, 1 unreachable                                                        │
- └───────────────────────────────────────────────────────────────────────────────────────────────┘
-```
+<p align="center">
+  <img src="docs/img/screenshots/dashboard.png" width="820" alt="hostpilot dashboard: health of all hosts in the dialog terminal UI">
+</p>
 
 ## Features
 
@@ -39,6 +31,21 @@ It has two front-ends over the same engine:
 | Audit | Every action is logged: one full log per run plus an audit trail (`hostpilot history`) |
 
 Every action runs on many hosts **in parallel** and ends with a per-host result and a summary. `--dry-run` shows what would happen, and destructive actions ask for confirmation (or need `--yes` in scripts).
+
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/img/screenshots/main-menu.png" alt="Main menu" width="420"><br><sub>Main menu</sub></td>
+    <td align="center"><img src="docs/img/screenshots/host-picker.png" alt="Host picker with online/offline state" width="420"><br><sub>Pick hosts (online state checked in parallel)</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/img/screenshots/backups.png" alt="Backup list" width="420"><br><sub>Backups with checksum verification</sub></td>
+    <td align="center"><img src="docs/img/screenshots/cli.png" alt="Command-line usage" width="420"><br><sub>The same features from the command line</sub></td>
+  </tr>
+</table>
+
+<sub>Taken against the Docker test lab described below; the two Windows hosts are offline on purpose to show how failures are reported.</sub>
 
 ## Requirements
 
