@@ -356,8 +356,8 @@ test_tui_lists_are_sized_to_content_and_radiolist_is_valid() {
     assert_contains "$args" "--radiolist"
     assert_not_contains "$args" "--separate-output" "dialog rejects --separate-output with --radiolist"
     assert_contains "$args" "--cancel-label Back"
-    # 2 linux hosts -> a list of 2 rows in a 10-row box, not the whole screen
-    assert_contains "$args" "Select the host: 10 "
+    # 2 linux hosts -> a list of 2 rows in a 9-row box, not the whole screen
+    assert_contains "$args" "Select the host: 9 "
     : >"$calls"
     hp_src "CALLS=$calls; $TUI_STUB"'
         tui_list --checklist T text a x off b y off'

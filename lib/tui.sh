@@ -45,9 +45,9 @@ tui_menu() {
     n=$(($# / 2))
     local lines h w
     lines=$(printf '%b' "$text" | wc -l)
-    ((n > TUI_H - 8 - lines)) && n=$((TUI_H - 8 - lines))
+    ((n > TUI_H - 7 - lines)) && n=$((TUI_H - 7 - lines))
     ((n < 3)) && n=3
-    h=$((n + 8 + lines))
+    h=$((n + 7 + lines))
     ((h > TUI_H)) && h=$TUI_H
     w=$((TUI_W < 90 ? TUI_W : 90))
     local -a cl
@@ -106,13 +106,28 @@ tui_info() {
 }
 
 tui_textbox() {
-    local title=$1 file=$2
+    local title=$1 file=$2 rows cols h w
     tui_size
+    # Fit the box to the text (short results get a small box), at most the screen.
+    read -r rows cols < <(awk '{ if (length($0) > m) m = length($0) } END { print NR, m + 0 }' "$file")
+    h=$((rows + 4))
+    w=$((cols + 6))
+    ((w < ${#title} + 12)) && w=$((${#title} + 12))
+    ((h < 10)) && h=10
+    ((w < 50)) && w=50
+    ((h > TUI_H)) && h=$TUI_H
+    ((w > TUI_W)) && w=$TUI_W
     if [[ $TUI_BIN == dialog ]]; then
-        _tui --title " $title " --exit-label Back --textbox "$file" "$TUI_H" "$TUI_W" >/dev/null
+        _tui --title " $title " --exit-label Back --textbox "$file" "$h" "$w" >/dev/null
     else
-        # whiptail's text box only leaves through its button: say how to get there
-        _tui --title " $title  (Tab, then Enter to go back) " --scrolltext --textbox "$file" "$TUI_H" "$TUI_W" >/dev/null
+        # whiptail's text box only leaves through its button: say how to get there.
+        # It also needs a few more rows than dialog for its padding and button.
+        h=$((rows + 7))
+        ((h < 10)) && h=10
+        ((h > TUI_H)) && h=$TUI_H
+        ((w < ${#title} + 40)) && w=$((${#title} + 40))
+        ((w > TUI_W)) && w=$TUI_W
+        _tui --title " $title  (Tab, then Enter to go back) " --scrolltext --textbox "$file" "$h" "$w" >/dev/null
     fi
     return 0
 }
@@ -123,9 +138,9 @@ _tui_list_size() {
     local n=$1 width=$2
     tui_size
     _L_N=$n
-    ((_L_N > TUI_H - 8)) && _L_N=$((TUI_H - 8))
+    ((_L_N > TUI_H - 7)) && _L_N=$((TUI_H - 7))
     ((_L_N < 1)) && _L_N=1
-    _L_H=$((_L_N + 8))
+    _L_H=$((_L_N + 7))
     _L_W=$((width + 16))
     ((_L_W < 50)) && _L_W=50
     ((_L_W > TUI_W)) && _L_W=$TUI_W
@@ -535,7 +550,7 @@ tui_backup_delete() {
 tui_backups() {
     local c keep
     while true; do
-        c=$(tui_menu Backups "Backups are stored in $(backup_root)" \
+        c=$(tui_menu Backups "Backups are stored in $(hp_tilde "$(backup_root)")" \
             create "Back up hosts now" \
             list "List backups" \
             verify "Verify all backups (checksum + gzip)" \
@@ -771,12 +786,12 @@ tui_main() {
             fi
             return 1
         fi
-        TUI_BACKTITLE="hostpilot $HP_VERSION  |  $(inventory_summary)  |  config: $HP_CONFIG_DIR"
+        TUI_BACKTITLE="hostpilot $HP_VERSION  |  $(inventory_summary)  |  config: $(hp_tilde "$HP_CONFIG_DIR")"
         local -a cl
         mapfile -t cl < <(_tui_cancel_label Quit)
         tui_size
         c=$(_tui --title " hostpilot " "${cl[@]}" --menu "$(inventory_summary)\nChoose an action:" \
-            "$((TUI_H < 21 ? TUI_H : 21))" "$((TUI_W < 76 ? TUI_W : 76))" 11 \
+            "$((TUI_H < 19 ? TUI_H : 19))" "$((TUI_W < 76 ? TUI_W : 76))" 11 \
             dashboard "Dashboard - health of all hosts" \
             monitor "Monitoring (CPU, memory, disk, system info)" \
             power "Power (reboot / shut down)" \
