@@ -121,4 +121,4 @@ jobs:
 
       - name: Show the registry entry
         run: |
-          curl -fsS "https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.joeldin/hostpilot" | jq .
+          curl -fsS "https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.JoelDin/hostpilot" | jq .

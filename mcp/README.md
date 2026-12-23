@@ -1,6 +1,6 @@
 # hostpilot MCP server
 
-<!-- mcp-name: io.github.joeldin/hostpilot -->
+<!-- mcp-name: io.github.JoelDin/hostpilot -->
 
 Let AI assistants that speak the [Model Context Protocol](https://modelcontextprotocol.io) (Claude Desktop and Claude Code, Codex, Cursor, VS Code Copilot, Gemini CLI, Zed, Cline and others) inspect your Linux and Windows servers through [hostpilot](https://github.com/JoelDin/hostpilot). When you explicitly allow it, they can also operate them.
 

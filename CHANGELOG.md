@@ -53,7 +53,7 @@ it, operate it. Full guide: [docs/mcp.md](docs/mcp.md).
 - **Docker image** `ghcr.io/joeldin/hostpilot-mcp` (multi-arch, non-root, tini). It contains
   the server and the CLI with bash, OpenSSH and sshpass, so nothing else is needed on the
   machine.
-- **MCP Registry:** `server.json` (`io.github.joeldin/hostpilot`, OCI package) is published on
+- **MCP Registry:** `server.json` (`io.github.JoelDin/hostpilot`, OCI package) is published on
   release.
 - **Client configs** for Claude Desktop, Claude Code, Codex, Cursor, VS Code, Gemini CLI,
   Windsurf/Devin, Zed, Cline, Continue, LM Studio and Docker, in

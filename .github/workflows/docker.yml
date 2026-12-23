@@ -124,7 +124,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest
           labels: |
-            io.modelcontextprotocol.server.name=io.github.joeldin/hostpilot
+            io.modelcontextprotocol.server.name=io.github.JoelDin/hostpilot
 
       - uses: docker/build-push-action@v7
         with:

@@ -975,7 +975,7 @@ Yes: `--allow-write --write-targets tag:staging`. Production stays visible but c
 
 **Is it on PyPI or the MCP Registry?**
 It installs from GitHub (`uvx --from git+https://github.com/JoelDin/hostpilot@v1.2.0 ...`) and as a container image
-(`ghcr.io/joeldin/hostpilot-mcp`). The image is published to the MCP Registry as `io.github.joeldin/hostpilot` on
+(`ghcr.io/joeldin/hostpilot-mcp`). The image is published to the MCP Registry as `io.github.JoelDin/hostpilot` on
 release.
 
 **Which protocol versions are supported?**

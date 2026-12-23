@@ -1,6 +1,6 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.joeldin/hostpilot",
+  "name": "io.github.JoelDin/hostpilot",
   "title": "hostpilot",
   "description": "Inspect Linux and Windows servers over SSH: health, logs, services, updates, backups. Writes opt-in.",
   "version": "1.2.0",

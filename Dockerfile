@@ -48,7 +48,7 @@ LABEL org.opencontainers.image.title="hostpilot-mcp" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}" \
-      io.modelcontextprotocol.server.name="io.github.joeldin/hostpilot"
+      io.modelcontextprotocol.server.name="io.github.JoelDin/hostpilot"
 
 # Runtime tools needed by the bash CLI. bash, coreutils (timeout, base64, sha256sum),
 # gzip, tar and iconv (libc-bin) are part of the slim base already; they are listed so the
