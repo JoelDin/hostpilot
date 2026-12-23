@@ -11,7 +11,34 @@ if [ -z "${BASH_VERSION:-}" ]; then
     exit 1
 fi
 
-HP_ROOT=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+# bash >= 4.4 is required. macOS ships bash 3.2 as /bin/bash: re-run with a newer bash
+# (HOSTPILOT_BASH, Homebrew/MacPorts paths, any bash on PATH) before parsing anything else.
+# Only bash 3.2 syntax may be used up to the 'source' lines below.
+if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
+    if [ -z "${HOSTPILOT_REEXEC:-}" ] && [ "${BASH_SOURCE[0]}" = "$0" ]; then
+        for _hp_b in "${HOSTPILOT_BASH:-}" /opt/homebrew/bin/bash /usr/local/bin/bash /opt/local/bin/bash \
+            /usr/pkg/bin/bash $(type -ap bash 2>/dev/null); do
+            [ -n "$_hp_b" ] && [ -x "$_hp_b" ] || continue
+            if "$_hp_b" -c '((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4)))' 2>/dev/null; then
+                HOSTPILOT_REEXEC=1 exec "$_hp_b" "$0" "$@"
+            fi
+        done
+    fi
+    echo "error: hostpilot needs bash >= 4.4 (found $BASH_VERSION)." >&2
+    echo "       macOS: brew install bash (hostpilot then finds /opt/homebrew/bin/bash by itself)," >&2
+    echo "       or set HOSTPILOT_BASH=/path/to/bash." >&2
+    exit 1
+fi
+
+# Directory of the real script, following symlinks (portable: no GNU 'readlink -f').
+_hp_self=${BASH_SOURCE[0]}
+while [ -L "$_hp_self" ]; do
+    _hp_dir=$(cd -P -- "$(dirname -- "$_hp_self")" && pwd)
+    _hp_self=$(readlink -- "$_hp_self")
+    case $_hp_self in /*) ;; *) _hp_self=$_hp_dir/$_hp_self ;; esac
+done
+HP_ROOT=$(cd -P -- "$(dirname -- "$_hp_self")" && pwd)
+unset _hp_self _hp_dir _hp_b
 
 # shellcheck source=lib/common.sh
 source "$HP_ROOT/lib/common.sh"

@@ -2,7 +2,7 @@
 # hostpilot - common helpers: output, colors, dependency checks, small utilities.
 # Sourced by the hostpilot entrypoint; do not execute directly.
 
-HP_VERSION="1.1.1"
+HP_VERSION="1.2.0"
 
 # Global runtime flags (set by the CLI / TUI, read by the engine).
 ASSUME_YES=${ASSUME_YES:-0}   # skip confirmations
@@ -56,6 +56,7 @@ hp_require_deps() {
             ssh|scp) err "'$c' not found. Install the OpenSSH client (apt install openssh-client / dnf install openssh-clients)." ;;
             dialog)  err "'dialog' not found. Install it (apt install dialog / dnf install dialog) or use the CLI (hostpilot --help)." ;;
             sshpass) err "'sshpass' not found but a Windows password is configured. Install it (apt install sshpass / dnf install sshpass) or switch to SSH keys." ;;
+            sha256) err "no SHA-256 tool found (sha256sum, shasum or openssl). Install coreutils or perl (shasum)." ;;
             iconv|base64|sha256sum|timeout|gzip|tar) err "'$c' not found. Install coreutils/glibc-common/gzip/tar." ;;
             *) err "'$c' not found." ;;
         esac
@@ -179,14 +180,20 @@ hp_doc_path() {
     printf 'docs/%s in the hostpilot repository' "$1"
 }
 
-# Milliseconds since the epoch (no fork on bash >= 5).
+# Milliseconds since the epoch (no fork on bash >= 5). Bash 4.4 falls back to date(1):
+# GNU date has %N; BSD/macOS date does not, so there the precision is one second.
 hp_now_ms() {
     local t=${EPOCHREALTIME:-}
     if [[ -n $t ]]; then
         t=${t//[.,]/}
         printf '%d' $((10#$t / 1000))
+        return 0
+    fi
+    t=$(date +%s%3N 2>/dev/null)
+    if [[ $t =~ ^[0-9]+$ ]]; then
+        printf '%s' "$t"
     else
-        date +%s%3N
+        printf '%d' $(($(printf '%(%s)T' -1) * 1000))
     fi
 }
 
@@ -225,3 +232,148 @@ hp_cleanup() {
     done
     HP_TMP_PATHS=()
 }
+
+# ------------------------------------------------------------------ portability
+# hostpilot runs on Linux, macOS (bash >= 4.4 from Homebrew) and Windows Git Bash (MSYS2).
+# GNU-only tools and options are wrapped here; on Linux the GNU tool is always used first,
+# so behaviour there is unchanged.
+
+# True on Windows Git Bash / MSYS2 / Cygwin (file modes are emulated there).
+hp_is_msys() { [[ ${OSTYPE:-} == msys* || ${OSTYPE:-} == cygwin* ]]; }
+
+# Absolute, symlink-free path of an existing file (portable 'readlink -f').
+hp_realpath() {
+    local p=$1 d l n=0
+    while [[ -L $p ]] && ((n++ < 40)); do
+        d=$(cd -P -- "$(dirname -- "$p")" && pwd) || return 1
+        l=$(readlink -- "$p") || return 1
+        [[ $l == /* ]] && p=$l || p=$d/$l
+    done
+    d=$(cd -P -- "$(dirname -- "$p")" && pwd) || return 1
+    printf '%s/%s' "${d%/}" "$(basename -- "$p")"
+}
+
+# hp_timeout SECONDS CMD [ARGS...]: run CMD, kill it (TERM) after SECONDS; exit code 124 on
+# timeout like GNU timeout. Uses timeout(1) or gtimeout (Homebrew coreutils) when present,
+# otherwise a pure bash watchdog. The watchdog never holds the caller's stdout/stderr open.
+hp_timeout() {
+    local secs=$1
+    shift
+    if [[ -z ${_HP_TIMEOUT_BIN+x} ]]; then
+        _HP_TIMEOUT_BIN=''
+        if hp_have timeout && timeout 5 true 2>/dev/null; then
+            _HP_TIMEOUT_BIN="timeout"
+        elif hp_have gtimeout; then
+            _HP_TIMEOUT_BIN=gtimeout
+        fi
+    fi
+    if [[ -n $_HP_TIMEOUT_BIN ]]; then
+        "$_HP_TIMEOUT_BIN" "$secs" "$@"
+        return
+    fi
+    local pid w rc wrc
+    "$@" &
+    pid=$!
+    (sleep "$secs" && kill -TERM "$pid") </dev/null >/dev/null 2>&1 &
+    w=$!
+    wait "$pid"
+    rc=$?
+    if kill -0 "$w" 2>/dev/null; then
+        kill "$w" 2>/dev/null
+        wait "$w" 2>/dev/null
+    else
+        wait "$w" 2>/dev/null
+        wrc=$?
+        ((wrc == 0)) && rc=124
+    fi
+    return "$rc"
+}
+
+# SHA-256 of a file, hex only: sha256sum, else shasum -a 256 (macOS), else openssl.
+hp_sha256() {
+    local out
+    if hp_have sha256sum; then
+        out=$(sha256sum -- "$1") || return 1
+    elif hp_have shasum; then
+        out=$(shasum -a 256 -- "$1") || return 1
+    elif hp_have openssl; then
+        out=$(openssl dgst -sha256 -r "$1") || return 1
+    else
+        return 1
+    fi
+    out=${out%% *}
+    printf '%s' "${out#\\}"
+}
+hp_have_sha256() { hp_have sha256sum || hp_have shasum || hp_have openssl; }
+
+# Size of a file in bytes (GNU stat, BSD stat, else wc -c).
+hp_file_size() {
+    local s
+    s=$(stat -c %s -- "$1" 2>/dev/null) || s=$(stat -f %z -- "$1" 2>/dev/null) || s=$(wc -c <"$1" 2>/dev/null)
+    s=${s//[[:space:]]/}
+    hp_is_int "$s" || s=0
+    printf '%s' "$s"
+}
+
+# Permission bits of a file in octal (e.g. 600): GNU stat, BSD stat, else parsed from ls -ld.
+hp_file_mode() {
+    local m p i v d=0 out=''
+    m=$(stat -c %a -- "$1" 2>/dev/null) && hp_is_int "$m" && { printf '%s' "$m"; return 0; }
+    m=$(stat -f %Lp -- "$1" 2>/dev/null) && hp_is_int "$m" && { printf '%s' "$m"; return 0; }
+    p=$(ls -ld -- "$1" 2>/dev/null) || return 1
+    p=${p:1:9}
+    ((${#p} == 9)) || return 1
+    for ((i = 0; i < 9; i++)); do
+        v=0
+        case ${p:i:1} in r) v=4 ;; w) v=2 ;; x | s | t) v=1 ;; esac
+        d=$((d + v))
+        if ((i % 3 == 2)); then out+="$d"; d=0; fi
+    done
+    printf '%s' "$out"
+}
+
+# base64 on one line (GNU base64 wraps at 76 columns, BSD base64 does not).
+hp_base64() { base64 | tr -d '\n\r'; }
+
+# Print the contents of FILE... as ONE quoted JSON string: CR removed, ANSI escape sequences
+# and other control characters (except tab and newline) stripped, invalid UTF-8 dropped,
+# trailing newlines removed. Streams through sed/tr/awk, so it is fast for large outputs.
+# hp_json_text FILE...   (missing / empty files are skipped)
+hp_json_text() {
+    local f esc=$'\033' tab=$'\t'
+    local -a files=()
+    for f in "$@"; do [[ -s $f ]] && files+=("$f"); done
+    if ((${#files[@]} == 0)); then
+        printf '""'
+        return 0
+    fi
+    cat -- "${files[@]}" | LC_ALL=C tr -d '\r' |
+        LC_ALL=C sed -e "s#${esc}\[[0-9;?]*[ -/]*[@-~]##g" -e "s#${esc}][^${esc}]*${esc}\\\\##g" |
+        LC_ALL=C tr -d '\000-\010\013\014\016-\037\177' | _hp_utf8_clean |
+        LC_ALL=C sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e "s/${tab}/\\\\t/g" |
+        LC_ALL=C awk 'BEGIN { printf "\"" }
+            { line[NR] = $0 }
+            END { n = NR; while (n > 0 && line[n] == "") n--
+                  for (i = 1; i <= n; i++) { if (i > 1) printf "\\n"; printf "%s", line[i] }
+                  printf "\"" }'
+}
+
+# Drop invalid UTF-8 (JSON must be valid UTF-8) when iconv is available.
+_hp_utf8_clean() {
+    if hp_have iconv; then
+        iconv -c -f UTF-8 -t UTF-8 2>/dev/null
+    else
+        cat
+    fi
+}
+
+# Who is acting, for the audit log: HOSTPILOT_ACTOR (e.g. "mcp") and HOSTPILOT_ACTOR_CLIENT
+# (e.g. "claude-code"). Only [A-Za-z0-9._:@/+-] are kept (others become _), max 64 chars,
+# so a value can never break the space separated key=value audit line.
+hp_audit_word() {
+    local v=$1
+    v=${v//[^A-Za-z0-9._:@\/+-]/_}
+    printf '%s' "${v:0:64}"
+}
+hp_actor() { hp_audit_word "${HOSTPILOT_ACTOR:-}"; }
+hp_actor_client() { [[ -n ${HOSTPILOT_ACTOR:-} ]] && hp_audit_word "${HOSTPILOT_ACTOR_CLIENT:-}"; return 0; }

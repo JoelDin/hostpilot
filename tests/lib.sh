@@ -14,6 +14,67 @@ LAB_DIR="$TESTS_DIR/lab"
 LAB_CONFIG_DIR="$LAB_DIR/config"
 CMD_TIMEOUT="${HOSTPILOT_TEST_TIMEOUT:-300}"
 
+# --- portability (Linux, macOS with Homebrew bash, Windows Git Bash) ----------
+
+# t_os : linux | macos | windows | other
+t_os() {
+    case "${OSTYPE:-}" in
+        linux*) echo linux ;;
+        darwin*) echo macos ;;
+        msys* | cygwin*) echo windows ;;
+        *) echo other ;;
+    esac
+}
+
+# Python for JSON checks: python3, else python (Windows runners only have python.exe;
+# the python3.exe there may be the Microsoft Store stub, so it is tested, not just found).
+if [[ -z "${PYTHON:-}" ]]; then
+    for _p in python3 python; do
+        if command -v "$_p" >/dev/null 2>&1 && "$_p" -c 'import json, sys; sys.exit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
+            PYTHON=$_p
+            break
+        fi
+    done
+    unset _p
+fi
+PYTHON="${PYTHON:-python3}"
+export PYTHONIOENCODING=utf-8 PYTHONUTF8=1
+
+# t_timeout SECONDS CMD... : GNU timeout, gtimeout (Homebrew), or a bash watchdog (rc 124).
+t_timeout() {
+    local secs=$1 pid w rc
+    shift
+    if command -v timeout >/dev/null 2>&1 && timeout 5 true 2>/dev/null; then
+        timeout "$secs" "$@"
+        return
+    elif command -v gtimeout >/dev/null 2>&1; then
+        gtimeout "$secs" "$@"
+        return
+    fi
+    "$@" &
+    pid=$!
+    (sleep "$secs" && kill -TERM "$pid") </dev/null >/dev/null 2>&1 &
+    w=$!
+    wait "$pid"
+    rc=$?
+    if kill -0 "$w" 2>/dev/null; then
+        kill "$w" 2>/dev/null
+        wait "$w" 2>/dev/null
+    else
+        wait "$w" 2>/dev/null && rc=124
+    fi
+    return "$rc"
+}
+
+# t_mode FILE : octal permission bits (GNU stat, BSD stat).
+t_mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null; }
+
+# t_sha256 FILE : prints the sha256sum-format line "<hex>  <name>" for FILE (run it in the
+# file's directory with a bare name).
+t_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi
+}
+
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     C_RED=$'\e[31m' C_GREEN=$'\e[32m' C_YELLOW=$'\e[33m' C_DIM=$'\e[2m' C_RESET=$'\e[0m'
 else
@@ -39,7 +100,7 @@ _fail() {
 # hp ARGS... : run hostpilot as a black box. stdin is /dev/null (never a TTY),
 # colors disabled. Sets OUT (stdout+stderr) and RC.
 hp() {
-    OUT="$(NO_COLOR=1 timeout "$CMD_TIMEOUT" "$HOSTPILOT" "$@" </dev/null 2>&1)"
+    OUT="$(NO_COLOR=1 t_timeout "$CMD_TIMEOUT" "$HOSTPILOT" "$@" </dev/null 2>&1)"
     RC=$?
     if [[ -n "${HP_TRACE:-}" ]]; then
         printf '    %s$ hostpilot %s -> rc=%s%s\n' "$C_DIM" "$*" "$RC" "$C_RESET"
@@ -51,7 +112,7 @@ hp() {
 hp_split() {
     local errf
     errf="$(mktemp)"
-    OUT="$(NO_COLOR=1 timeout "$CMD_TIMEOUT" "$HOSTPILOT" "$@" </dev/null 2>"$errf")"
+    OUT="$(NO_COLOR=1 t_timeout "$CMD_TIMEOUT" "$HOSTPILOT" "$@" </dev/null 2>"$errf")"
     RC=$?
     # shellcheck disable=SC2034  # read by tests that need stderr
     ERR="$(cat "$errf")"
@@ -99,25 +160,27 @@ assert_no_file() {
     [[ ! -e "$1" ]] || _fail "${2:-file should not exist: $1}"
 }
 
-assert_mode() {         # path octal-mode
+assert_mode() {         # path octal-mode (not checked on Windows: modes are emulated there)
     local m
-    m="$(stat -c '%a' "$1" 2>/dev/null)"
+    [[ "$(t_os)" == windows ]] && return 0
+    m="$(t_mode "$1")"
     [[ "$m" == "$2" ]] || _fail "mode of $1: expected $2, got ${m:-<missing>}"
 }
 
 assert_json() {         # text [message] -- valid JSON
-    if ! printf '%s' "$1" | python3 -m json.tool >/dev/null 2>&1; then
+    if ! printf '%s' "$1" | "$PYTHON" -m json.tool >/dev/null 2>&1; then
         _fail "${2:-invalid JSON}" "$1"
         return 1
     fi
 }
 
 # json_eval JSON PYTHON-EXPR : evaluates EXPR with `d` bound to the parsed JSON, prints result.
+# (CRs removed: Python on Windows prints CRLF line endings)
 json_eval() {
-    printf '%s' "$1" | python3 -c 'import json,sys
+    printf '%s' "$1" | "$PYTHON" -c 'import json,sys
 d=json.load(sys.stdin)
 r=eval(sys.argv[1])
-print(json.dumps(r) if isinstance(r,(dict,list,bool)) or r is None else r)' "$2" 2>&1
+print(json.dumps(r) if isinstance(r,(dict,list,bool)) or r is None else r)' "$2" 2>&1 | tr -d '\r'
 }
 
 # assert_json_true JSON PYTHON-EXPR [message]
@@ -192,7 +255,7 @@ HOSTS
 fake_ssh_port() {
     local dir pid i
     dir="$(new_tmp)"
-    python3 - "$dir/port" <<'PY' >/dev/null 2>&1 &
+    "$PYTHON" - "$dir/port" <<'PY' >/dev/null 2>&1 &
 import socket, sys
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(("127.0.0.1", 0)); s.listen(16)
@@ -215,6 +278,74 @@ _cleanup_bg() {
         [[ -f "$f" ]] && kill "$(cat "$f")" 2>/dev/null
     done
     return 0
+}
+
+# use_fake_ssh : put a fake 'ssh' (and 'scp') first on PATH for this test. Nothing is ever
+# contacted: the fake answers according to the SSH user of the host (-o User=...):
+#   json   prints a JSON object on stdout (and a warning on stderr), exit 0
+#   text   prints two text lines (and a note on stderr), exit 0
+#   fail   prints "partial" on stdout and "boom: it failed" on stderr, exit 1
+#   bk     backup create: a gzip archive on stdout (HOSTPILOT_METHOD=tar on stderr);
+#          anything else (restore): reads stdin, exit 0
+#   updyes / updno   update apply: ends with "Reboot required:  yes (...)" / "... no";
+#          any other call (the reboot script): "Reboot scheduled", exit 0
+# Every call is appended to $FAKE_SSH_LOG (one line: user and remote command).
+use_fake_ssh() {
+    local bin
+    bin="$(new_tmp)/bin"
+    mkdir -p "$bin"
+    export FAKE_SSH_LOG="$bin/calls.log"
+    : >"$FAKE_SSH_LOG"
+    cat >"$bin/ssh" <<'FAKE'
+#!/usr/bin/env bash
+user='' remote="${*: -1}"
+prev=''
+for a in "$@"; do
+    [[ $prev == -o && $a == User=* ]] && user=${a#User=}
+    prev=$a
+done
+printf '%s %s\n' "$user" "${remote:0:200}" >>"$FAKE_SSH_LOG"
+case $user in
+    json) cat >/dev/null; echo 'warning: something on stderr' >&2; printf '%s\n' '{"answer":42,"text":"a \"quoted\" word"}' ;;
+    text) cat >/dev/null; printf 'hello from text\nsecond line\n'; echo 'note on stderr' >&2 ;;
+    fail) cat >/dev/null; echo partial; echo 'boom: it failed' >&2; exit 1 ;;
+    bk)
+        if [[ $remote == *--lvm* ]]; then
+            cat >/dev/null; echo 'HOSTPILOT_METHOD=tar' >&2; printf 'fake backup data\n' | gzip -c
+        else
+            cat >/dev/null
+        fi ;;
+    updyes | updno)
+        cat >/dev/null
+        if [[ $remote == *"-- apply"* ]]; then
+            echo 'Result:            updates applied successfully'
+            if [[ $user == updyes ]]; then echo 'Reboot required:   yes (/var/run/reboot-required exists)'
+            else echo 'Reboot required:   no'; fi
+        else
+            echo 'Reboot scheduled in 2s'
+        fi ;;
+    *) cat >/dev/null; echo "fake ssh: unknown user '$user'" >&2; exit 255 ;;
+esac
+FAKE
+    chmod +x "$bin/ssh"
+    export PATH="$bin:$PATH"
+}
+
+# make_fake_fleet : a config dir (printed) whose hosts are reachable (fake listener) and
+# answer through use_fake_ssh, plus one unreachable host. Call use_fake_ssh too.
+#   jhost (json)  thost (text)  fhost (fail)  bhost (bk)  wjson (windows, json)  dead (port 1)
+make_fake_fleet() {
+    local port
+    port="$(fake_ssh_port)"
+    make_fixture "$(cat <<HOSTS
+jhost | 127.0.0.1 | linux   | json | $port | a
+thost | 127.0.0.1 | linux   | text | $port | a
+fhost | 127.0.0.1 | linux   | fail | $port | a
+bhost | 127.0.0.1 | linux   | bk   | $port | b
+wjson | 127.0.0.1 | windows | json | $port | w
+dead  | 127.0.0.1 | linux   | json | 1     | d
+HOSTS
+)"
 }
 
 # require_core : skip when the hostpilot entrypoint does not exist yet.
