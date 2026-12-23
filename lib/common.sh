@@ -411,7 +411,7 @@ function hex4(h,   i, v, d) {
 function str(   c, cp, lo) {
     p++
     while (p <= n) {
-        if (match(substr(s, p, 512), plain)) { p += RLENGTH; if (p > n) break }
+        if (match(substr(s, p, 512), plain)) { p += RLENGTH; if (p > n) break; continue }
         c = substr(s, p, 1)
         if (c == "\"") { p++; return 1 }
         if (c == "\\") {

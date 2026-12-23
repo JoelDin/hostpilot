@@ -108,8 +108,8 @@ it, operate it. Full guide: [docs/mcp.md](docs/mcp.md).
   "remote script returned invalid JSON". A host can no longer forge other hosts' elements or
   break the array. Code points above U+10FFFF and lone surrogate escapes are dropped or
   rejected.
-- PowerShell string quoting also escapes the typographic quotes ‘ ’ ‚ ‛.
-- The Windows restore creates the destination with `-LiteralPath`.
+- PowerShell string quoting also escapes the typographic quotes ‘ ’ ‚ ‛, so a run argument or
+  restore destination cannot end the quoted string early.
 
 ### Changed
 - `--dry-run` plans are one readable line per host step: host, OS, ssh

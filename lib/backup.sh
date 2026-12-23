@@ -458,7 +458,7 @@ _ph_backup_restore() {
         fi
         local q
         q=$(_ps_sq "$dest")
-        remote_ps "$h" "\$ErrorActionPreference='Stop';\$rc=1;try{New-Item -ItemType Directory -Force -LiteralPath '$q'|Out-Null;& tar.exe -xzf '$tmp' -C '$q';\$rc=\$LASTEXITCODE}catch{[Console]::Error.WriteLine(\$_.Exception.Message)}finally{Remove-Item -LiteralPath '$tmp' -Force -ErrorAction SilentlyContinue};exit \$rc" \
+        remote_ps "$h" "\$ErrorActionPreference='Stop';\$rc=1;try{New-Item -ItemType Directory -Force -Path '$q'|Out-Null;& tar.exe -xzf '$tmp' -C '$q';\$rc=\$LASTEXITCODE}catch{[Console]::Error.WriteLine(\$_.Exception.Message)}finally{Remove-Item -LiteralPath '$tmp' -Force -ErrorAction SilentlyContinue};exit \$rc" \
             "PowerShell: create $dest and extract $tmp into it (tar.exe -xzf), then delete $tmp"
         rc=$?
         [[ $DRY_RUN -eq 1 ]] && return 0

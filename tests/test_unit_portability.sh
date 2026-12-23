@@ -129,6 +129,10 @@ CASES
         printf 'invalid\t{"k":"a\001b"}\n'
         printf 'valid\t{"deep":%s1%s}\n' "$(printf '[%.0s' {1..150})" "$(printf ']%.0s' {1..150})"
         printf 'invalid\t{"deep":%s1%s}\n' "$(printf '[%.0s' {1..300})" "$(printf ']%.0s' {1..300})"
+        # Review 3 (B1): plain runs longer than the 512-char scan window (long log lines)
+        printf 'valid\t{"msg":"%s"}\n' "$(printf 'x%.0s' {1..513})"
+        printf 'valid\t{"msg":"%s\\n%s","n":1}\n' "$(printf 'a%.0s' {1..2000})" "$(printf 'b%.0s' {1..1100})"
+        printf 'invalid\t{"msg":"%s}\n' "$(printf 'x%.0s' {1..1500})"
     } >>"$d/cases"
     hp_src "while IFS=\$'\\t' read -r want line; do
             if out=\$(LC_ALL=C awk \"\$HP_JSON_VALIDATE_AWK\" <<<\"\$line\"); then got=valid; else got=invalid; fi
@@ -137,7 +141,8 @@ CASES
         done <'$d/cases'; echo finished"
     assert_eq finished "$OUT" "validator verdicts"
     # a large valid object (journal-sized) is accepted, quickly
-    "$PYTHON" -c 'import json; print(json.dumps({"entries": [{"message": "line %d \"q\" \\ é }{" % i} for i in range(20000)]}, ensure_ascii=False))' >"$d/big"
+    # written as bytes: print() on Windows would add CRLF line endings (review 3, B4)
+    "$PYTHON" -c 'import json, sys; sys.stdout.buffer.write((json.dumps({"entries": [{"message": "line %d \"q\" \\ é }{" % i} for i in range(20000)]}, ensure_ascii=False) + "\n").encode())' >"$d/big"
     hp_src "LC_ALL=C awk \"\$HP_JSON_VALIDATE_AWK\" <'$d/big' | cmp -s - '$d/big' && echo same"
     assert_eq same "$OUT" "a 1.5 MB object passes unchanged"
 }

@@ -167,6 +167,12 @@ test_ps_quoting_round_trips() {
         printf '[Console]::Out.WriteLine([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(%s)))\n' \
             "$(NO_COLOR=1 HOSTPILOT_SOURCE_ONLY=1 bash -c 'source "$1" && _ps_quote "$2"' _ "$HOSTPILOT" "$v")" >>"$d/q.ps1"
     done
+    # Review 3 (B2): the restore's New-Item must be valid PowerShell (New-Item has no -LiteralPath)
+    # and must create a folder whose name has wildcard characters literally.
+    # shellcheck disable=SC2016
+    printf '%s\n' '$q = Join-Path $PSScriptRoot "dest [1] x"' \
+        "$(grep -o "New-Item -ItemType Directory -Force -Path '\$q'" "$REPO_DIR/lib/backup.sh" | sed "s/'\\\$q'/\$q/")|Out-Null" \
+        '[Console]::Out.WriteLine("NEWITEM:" + (Test-Path -LiteralPath $q -PathType Container))' >>"$d/q.ps1"
     # PowerShell 5.1 reads a BOM-less script as ANSI: the real bootstrap sends UTF-16
     # (-EncodedCommand); pwsh 7 reads UTF-8, which is what this test runs.
     runner='pwsh -NoProfile -NonInteractive -File "$1/q.ps1" 2>&1'
@@ -178,14 +184,14 @@ test_ps_quoting_round_trips() {
         skip "no pwsh and no $PWSH_IMAGE image"
     fi
     assert_not_contains "$out" "PWNED" "a value escaped its quotes"
+    assert_eq "NEWITEM:True" "$(tail -n 1 <<<"$out")" "restore's New-Item creates a wildcard-named folder"
+    out="$(sed '$d' <<<"$out")"
     while IFS= read -r got; do
         want=$(printf '%s' "${values[i]}" | base64 | tr -d '\n')
         assert_eq "$want" "$got" "value $i (${values[i]}) round-trips"
         i=$((i + 1))
     done <<<"$out"
     assert_eq "${#values[@]}" "$i" "one line per value"
-    # the Windows restore creates the destination with -LiteralPath (no wildcard expansion)
-    assert_contains "$(grep -n 'New-Item' "$REPO_DIR/lib/backup.sh")" "-LiteralPath '\$q'"
 }
 
 run_tests
