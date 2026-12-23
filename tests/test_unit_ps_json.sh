@@ -154,4 +154,38 @@ test_windows_scripts_json_with_mocks() {
     assert_contains "$out" "-Json is only supported with -Mode check"
 }
 
+# Regression (review 2): values embedded in PowerShell '...' strings (run argv, restore
+# destination) must survive verbatim, including the typographic quotes ‘ ’ ‚ ‛ that
+# PowerShell also treats as string delimiters. Each value is quoted by hostpilot's _ps_quote,
+# evaluated by PowerShell, and compared as base64 of its UTF-8 bytes.
+test_ps_quoting_round_trips() {
+    local d runner out got want i=0 v
+    local -a values=("plain" "it's" "x’;Write-Output PWNED;’" "‘a‛b‚c’" "'’‘'" '$(Write-Output PWNED) `n $env:PATH' 'C:\Temp\x [1]*?' "tab	end" "ñ日本")
+    d="$(new_tmp)"
+    : >"$d/q.ps1"
+    for v in "${values[@]}"; do
+        printf '[Console]::Out.WriteLine([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(%s)))\n' \
+            "$(NO_COLOR=1 HOSTPILOT_SOURCE_ONLY=1 bash -c 'source "$1" && _ps_quote "$2"' _ "$HOSTPILOT" "$v")" >>"$d/q.ps1"
+    done
+    # PowerShell 5.1 reads a BOM-less script as ANSI: the real bootstrap sends UTF-16
+    # (-EncodedCommand); pwsh 7 reads UTF-8, which is what this test runs.
+    runner='pwsh -NoProfile -NonInteractive -File "$1/q.ps1" 2>&1'
+    if command -v pwsh >/dev/null 2>&1; then
+        out="$(bash -c "$runner" _ "$d" | tr -d '\r')"
+    elif command -v docker >/dev/null 2>&1 && docker image inspect "$PWSH_IMAGE" >/dev/null 2>&1; then
+        out="$(tar -cf - -C "$d" . | docker run --rm -i "$PWSH_IMAGE" bash -c 'mkdir -p /w && tar -xf - -C /w && '"$runner" _ /w | tr -d '\r')"
+    else
+        skip "no pwsh and no $PWSH_IMAGE image"
+    fi
+    assert_not_contains "$out" "PWNED" "a value escaped its quotes"
+    while IFS= read -r got; do
+        want=$(printf '%s' "${values[i]}" | base64 | tr -d '\n')
+        assert_eq "$want" "$got" "value $i (${values[i]}) round-trips"
+        i=$((i + 1))
+    done <<<"$out"
+    assert_eq "${#values[@]}" "$i" "one line per value"
+    # the Windows restore creates the destination with -LiteralPath (no wildcard expansion)
+    assert_contains "$(grep -n 'New-Item' "$REPO_DIR/lib/backup.sh")" "-LiteralPath '\$q'"
+}
+
 run_tests

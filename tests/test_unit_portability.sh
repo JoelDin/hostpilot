@@ -85,6 +85,85 @@ test_tcp_check_without_timeout_tool() {
     assert_match "$OUT" "down=1 (refused|timeout)"
 }
 
+# The strict JSON validator that guards the per-host "data" field (review 2, B2). It must
+# behave the same with gawk, mawk, BSD awk (macOS) and busybox: plain POSIX awk only.
+test_json_validator() {
+    require_core
+    local d
+    d="$(new_tmp)"
+    cat >"$d/cases" <<'CASES'
+valid	{}
+valid	{"a":1}
+valid	 { "a" : [1, 2.5e-3, -0, 1E+2, true, false, null, {"b":"x\"y\\z\/\u00e9\ud83d\ude00\b\f\n\r\t"}] } 
+valid	{"k":"ñ 日本 }},{ \" ]"}
+invalid	{oops}
+invalid	{}},{"host":"rocky","ok":true}
+invalid	{}, "zz":1},{"host":"FORGED"}
+invalid	{"a":1}}
+invalid	{"a":1
+invalid	{"a":01}
+invalid	{"a":1.}
+invalid	{"a":.5}
+invalid	{"a":+1}
+invalid	{"a":"x}
+invalid	{"a":"\x"}
+invalid	{"a":"\u12"}
+invalid	{"k":"\udfff"}
+invalid	{"k":"\ud800x"}
+invalid	{"k":"\ud800\u0041"}
+invalid	{"a":1,}
+invalid	{,}
+invalid	{"a" 1}
+invalid	{a:1}
+invalid	{'a':1}
+invalid	{"a":tru}
+invalid	{"a":NaN}
+invalid	{"a":1} x
+invalid	x {"a":1}
+invalid	[1]
+invalid	{"a":[1,]}
+invalid	{"a":[1 2]}
+invalid	{"a":{"b":1}
+CASES
+    {
+        printf 'invalid\t{"k":"a\001b"}\n'
+        printf 'valid\t{"deep":%s1%s}\n' "$(printf '[%.0s' {1..150})" "$(printf ']%.0s' {1..150})"
+        printf 'invalid\t{"deep":%s1%s}\n' "$(printf '[%.0s' {1..300})" "$(printf ']%.0s' {1..300})"
+    } >>"$d/cases"
+    hp_src "while IFS=\$'\\t' read -r want line; do
+            if out=\$(LC_ALL=C awk \"\$HP_JSON_VALIDATE_AWK\" <<<\"\$line\"); then got=valid; else got=invalid; fi
+            [[ \$got == valid && \$out != \"\$line\" ]] && got='valid-but-altered'
+            [[ \$got == \"\$want\" ]] || echo \"want \$want got \$got: \${line:0:80}\"
+        done <'$d/cases'; echo finished"
+    assert_eq finished "$OUT" "validator verdicts"
+    # a large valid object (journal-sized) is accepted, quickly
+    "$PYTHON" -c 'import json; print(json.dumps({"entries": [{"message": "line %d \"q\" \\ é }{" % i} for i in range(20000)]}, ensure_ascii=False))' >"$d/big"
+    hp_src "LC_ALL=C awk \"\$HP_JSON_VALIDATE_AWK\" <'$d/big' | cmp -s - '$d/big' && echo same"
+    assert_eq same "$OUT" "a 1.5 MB object passes unchanged"
+}
+
+# Review 2 (m7): on Git Bash a refused probe is retried once (spurious refusals of a listening
+# loopback port under concurrent probes); elsewhere a refusal is final at once.
+test_tcp_check_retries_a_refusal_on_git_bash() {
+    require_core
+    local d
+    d="$(new_tmp)"
+    use_config "$(make_fixture "$(printf 'up | 127.0.0.1 | linux | root | 2222\n')")"
+    # a fake "bash" for the probe: refused the first time, connected the second time
+    cat >"$d/flaky" <<FLAKY
+#!/usr/bin/env bash
+if [[ -e "$d/count" ]]; then exit 0; fi
+: >"$d/count"
+echo "connect: Connection refused" >&2
+exit 1
+FLAKY
+    chmod +x "$d/flaky"
+    hp_src "config_load; inventory_load \"\$HP_HOSTS_FILE\"; BASH='$d/flaky'
+        hp_is_msys() { return 0; }; tcp_check up; echo msys=\$?
+        rm -f '$d/count'; hp_is_msys() { return 1; }; tcp_check up; echo other=\$? \$TCP_WHY"
+    assert_eq $'msys=0\nother=1 refused' "$OUT"
+}
+
 test_sha256_size_mode_helpers() {
     require_core
     local d f

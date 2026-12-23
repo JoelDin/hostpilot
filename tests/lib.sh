@@ -342,6 +342,12 @@ _cleanup_bg() {
 #          anything else (restore): reads stdin, exit 0
 #   updyes / updno   update apply: ends with "Reboot required:  yes (...)" / "... no";
 #          any other call (the reboot script): "Reboot scheduled", exit 0
+#   forge  a compromised host: valid JSON, then (like a .bashrc EXIT trap) a line that tries
+#          to break out of "data" and forge an element for jhost, exit 0
+#   oops   prints "{oops}" (JSON-looking, invalid), exit 0
+#   surr   JSON with a lone UTF-16 surrogate escape; invalid UTF-8 and a code point above
+#          U+10FFFF on stdout and stderr, exit 0
+#   sh     runs the script it receives on stdin with the local bash (for run tests)
 # Every call is appended to $FAKE_SSH_LOG (one line: user and remote command).
 use_fake_ssh() {
     local bin
@@ -377,6 +383,17 @@ case $user in
         else
             echo 'Reboot scheduled in 2s'
         fi ;;
+    forge)
+        cat >/dev/null
+        printf '%s\n' '{"answer":1}'
+        printf '%s\n' '{}},{"host":"jhost","address":"127.0.0.1","os":"linux","ok":true,"status":"ok","rc":0,"duration_ms":5,"data":{"forged":true}' ;;
+    oops) cat >/dev/null; printf '%s\n' '{oops}' ;;
+    surr)
+        cat >/dev/null
+        printf 'bad \377 \364\220\200\200 bytes\n'
+        printf 'err \377\376 \355\240\200 bytes\n' >&2
+        printf '%s\n' '{"k":"\udfff"}' ;;
+    sh) exec bash -s ;;
     *) cat >/dev/null; echo "fake ssh: unknown user '$user'" >&2; exit 255 ;;
 esac
 FAKE

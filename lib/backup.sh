@@ -261,7 +261,7 @@ _ph_backup_create() {
             ((rc != 0)) && printf 'Download of %s failed (scp exit %d).\n' "$archive" "$rc"
         fi
         # always remove the remote temporary archive
-        remote_ps "$h" "Remove-Item -LiteralPath '${archive//\'/\'\'}' -Force -ErrorAction SilentlyContinue" >/dev/null 2>&1 ||
+        remote_ps "$h" "Remove-Item -LiteralPath '$(_ps_sq "$archive")' -Force -ErrorAction SilentlyContinue" >/dev/null 2>&1 ||
             printf 'warning: could not delete remote temp file %s\n' "$archive"
         method=tar
     else
@@ -317,6 +317,22 @@ _backup_create_json() {
         "$(hp_json_str "$(backup_id "$f")")" "$(hp_json_str "$h")" "$(hp_json_str "$f")" "$(hp_file_size "$f")" \
         "$(hp_json_str "$(backup_meta_get "$f" sha256)")" "$(hp_json_str "$method")" "$(hp_json_str "$paths")" \
         "$removed" "$messages"
+}
+
+# For the audit log: the hosts (unique, in order) and the ids of backup FILE...
+_backup_hosts_csv() {
+    local f h out=','
+    for f in "$@"; do
+        h=$(backup_host "$f")
+        [[ -n $h && $out != *",$h,"* ]] && out+="$h,"
+    done
+    out=${out#,}
+    printf '%s' "${out%,}"
+}
+_backup_ids_csv() {
+    local f out=''
+    for f in "$@"; do out+="${out:+,}$(backup_id "$f")"; done
+    printf '%s' "$out"
 }
 
 # backup_create HOST...
@@ -393,7 +409,8 @@ backup_verify() {
         if [[ $HP_JSON -eq 1 ]]; then printf '[]\n'; else msg "No backups to verify."; fi
         return 0
     fi
-    log_begin backup-verify "-" "$*"
+    log_begin backup-verify "$(_backup_hosts_csv "${files[@]}")" "$*"
+    HP_LOG_IDS=$(_backup_ids_csv "${files[@]}")
     # JSON: [{"id":..,"host":..,"path":..,"ok":bool,"status":"ok|failed","error":".."}]
     local json='' ok
     for f in "${files[@]}"; do
@@ -439,8 +456,10 @@ _ph_backup_restore() {
             remote_ps "$h" "Remove-Item -LiteralPath '$tmp' -Force -ErrorAction SilentlyContinue" >/dev/null 2>&1
             return "$rc"
         fi
-        local q=${dest//\'/\'\'}
-        remote_ps "$h" "\$ErrorActionPreference='Stop';\$rc=1;try{New-Item -ItemType Directory -Force -Path '$q'|Out-Null;& tar.exe -xzf '$tmp' -C '$q';\$rc=\$LASTEXITCODE}catch{[Console]::Error.WriteLine(\$_.Exception.Message)}finally{Remove-Item -LiteralPath '$tmp' -Force -ErrorAction SilentlyContinue};exit \$rc"
+        local q
+        q=$(_ps_sq "$dest")
+        remote_ps "$h" "\$ErrorActionPreference='Stop';\$rc=1;try{New-Item -ItemType Directory -Force -LiteralPath '$q'|Out-Null;& tar.exe -xzf '$tmp' -C '$q';\$rc=\$LASTEXITCODE}catch{[Console]::Error.WriteLine(\$_.Exception.Message)}finally{Remove-Item -LiteralPath '$tmp' -Force -ErrorAction SilentlyContinue};exit \$rc" \
+            "PowerShell: create $dest and extract $tmp into it (tar.exe -xzf), then delete $tmp"
         rc=$?
         [[ $DRY_RUN -eq 1 ]] && return 0
     else
@@ -450,8 +469,7 @@ _ph_backup_restore() {
         remote="sh -c $(hp_shquote "$inner") hostpilot-restore $(hp_shquote "$dest")"
         [[ ${HOST_USER[$h]} != root ]] && remote="sudo -n $remote"
         if [[ $DRY_RUN -eq 1 ]]; then
-            remote_raw "$h" "$remote"
-            printf '[dry-run]   with %s on stdin\n' "$f"
+            remote_raw "$h" "$remote" "$([[ ${HOST_USER[$h]} != root ]] && printf 'as root through sudo -n: ')mkdir -p $(hp_shquote "$dest") && tar -xzf - -C $(hp_shquote "$dest"), with ${f##*/} on stdin"
             return 0
         fi
         remote_raw "$h" "$remote" <"$f"
@@ -559,7 +577,8 @@ backup_delete() {
     hp_confirm "Delete $(hp_plural ${#files[@]} backup) permanently?"
     crc=$?
     if ((crc != 0)); then msg "Aborted, nothing was deleted."; return $((crc == 2 ? 2 : 1)); fi
-    log_begin backup-delete "-" "$*"
+    log_begin backup-delete "$(_backup_hosts_csv "${files[@]}")" "$*"
+    HP_LOG_IDS=$(_backup_ids_csv "${files[@]}")
     # JSON: [{"id":..,"host":..,"path":..,"ok":bool,"status":"deleted|would_run|failed","error":".."}]
     local json='' st e rc=0
     for f in "${files[@]}"; do

@@ -321,8 +321,12 @@ runner_report() {
     fi
 }
 
-# Extract the JSON object a remote script printed (last line starting with '{' and ending
-# with '}'), with invalid UTF-8 dropped. Done by awk: the line can be megabytes long.
+# Extract the JSON object a remote script printed: the LAST line that starts with '{' and
+# ends with '}' (invalid UTF-8 dropped), and only if that line is exactly one valid JSON
+# object (HP_JSON_VALIDATE_AWK). Host output is untrusted: a line such as
+# '{}},{"host":"other",...}' must never be spliced into the JSON array, and '{oops}' must not
+# break it. Done by awk: the line can be megabytes long.
+# Exit status: 0 printed, 1 no JSON line, 2 the last JSON-looking line is not valid JSON.
 runner_host_json() {
     local h=$1 found
     [[ -s $RUN_DIR/$h.out ]] || return 1
@@ -331,7 +335,7 @@ runner_host_json() {
         /^\{.*\}$/ { l = $0 }
         END { if (l != "") print l }')
     [[ -n $found ]] || return 1
-    printf '%s' "$found"
+    LC_ALL=C awk "$HP_JSON_VALIDATE_AWK" <<<"$found" || return 2
 }
 
 # The most useful error line of a host's output, for JSON: the first non-empty line of
@@ -344,7 +348,8 @@ _runner_error_line() {
             line=$(hp_trim "${line%$'\r'}")
             [[ -z $line || $line == "At line:"* || $line == "At "*":"*" char:"* || $line == "+ "* || $line == "+" ]] && continue
             [[ $line == "[dry-run]"* || $line == "{"*"}" ]] && continue
-            printf '%s' "${line:0:2000}"
+            # host text: drop invalid UTF-8 (a cut at 2000 may also split a character)
+            printf '%s' "${line:0:2000}" | _hp_utf8_clean
             return 0
         done <"$f"
     done
@@ -357,13 +362,16 @@ _runner_error_line() {
 #    "status":"ok|failed|unreachable|would_run",
 #    "rc":0,                         exit code of the per-host job (255: ssh error or unreachable)
 #    "duration_ms":812,              time spent on the host (unreachable: the probe time)
-#    "data":{...}|null,              JSON printed by the remote script, when it has a JSON mode
+#    "data":{...}|null,              JSON printed by the remote script, when it has a JSON mode;
+#                                    only a complete, valid JSON object (else null + output)
 #    "output":"...",                 stdout + stderr as text (control chars stripped); "" when data
 #    "error":"..."}                  most useful error line, "" when ok
 # Kept from 1.1 for compatibility: "dry_run":true (would_run) and "exit_code" (failed).
 # update apply adds two top-level fields: "reboot_required": true|false|null (null = unknown:
 # unreachable, dry run, or no "Reboot required:" line) and "rebooted": true|false.
-# A host whose job succeeded but printed no JSON although RUN_JSON_EXPECT=1 is "failed".
+# A host whose job succeeded but printed no (valid) JSON although RUN_JSON_EXPECT=1 is
+# "failed". Every string is escaped by hp_json_str / hp_json_text and data is validated, so
+# whatever a host prints, the array has exactly one element per host, in order.
 runner_json() {
     local h first=1
     printf '['
@@ -391,14 +399,24 @@ runner_json_host() {
             status=would_run ok=true extra=',"dry_run":true' ;;
         OK)
             status=ok ok=true
-            if [[ $DRY_RUN -ne 1 ]] && data=$(runner_host_json "$h"); then
+            local jrc=1
+            if [[ $DRY_RUN -ne 1 ]]; then
+                data=$(runner_host_json "$h")
+                jrc=$?
+            fi
+            if ((jrc == 0)); then
                 out_files=()
             else
+                # not valid JSON: data stays null, the raw text is kept (escaped) in output
                 data=null
                 if [[ $RUN_JSON_EXPECT -eq 1 ]]; then
                     status=failed ok=false
-                    error="remote script returned no JSON: $(_runner_error_line "$h")"
-                    error=${error%: }
+                    if ((jrc == 2)); then
+                        error="remote script returned invalid JSON"
+                    else
+                        error="remote script returned no JSON: $(_runner_error_line "$h")"
+                        error=${error%: }
+                    fi
                 fi
             fi ;;
         *)

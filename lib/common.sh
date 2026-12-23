@@ -377,14 +377,139 @@ hp_json_text() {
                   printf "\"" }'
 }
 
-# Drop invalid UTF-8 (JSON must be valid UTF-8) when iconv is available.
+# Drop invalid UTF-8 (JSON must be valid UTF-8) when iconv is available. glibc's iconv still
+# lets through code points above U+10FFFF (F4 90.., and the old 5/6-byte forms F5..FD), which
+# strict decoders such as Python's reject: sed removes those sequences (bytes, C locale).
 _hp_utf8_clean() {
     if hp_have iconv; then
-        iconv -c -f UTF-8 -t UTF-8 2>/dev/null
+        iconv -c -f UTF-8 -t UTF-8 2>/dev/null |
+            LC_ALL=C sed $'s/\xf4[\x90-\xbf][\x80-\xbf]*//g; s/[\xf5-\xff][\x80-\xbf]*//g'
     else
         cat
     fi
 }
+
+# Strict JSON validator (RFC 8259) for ONE line, as an awk program: the line is printed if it
+# is exactly one complete JSON object, nothing before or after it. It tracks strings and
+# escapes, so a host printing '{}},{"host":"x"...' or '{oops}' is rejected instead of being
+# spliced into the per-host JSON. Lone UTF-16 surrogate escapes (\ud800-\udfff unpaired) and
+# raw control characters in strings are rejected too (strict decoders choke on them).
+# Nesting deeper than 200 levels is rejected. Exit status: 0 valid, 1 invalid.
+# Usage: LC_ALL=C awk "$HP_JSON_VALIDATE_AWK" <<<"$line"
+# shellcheck disable=SC2016  # awk program
+HP_JSON_VALIDATE_AWK='
+function bad() { fail = 1; return 0 }
+function ws(   c) {
+    while (p <= n) { c = substr(s, p, 1); if (c == " " || c == "\t") p++; else break }
+}
+function hex4(h,   i, v, d) {
+    if (h !~ /^[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$/) return -1
+    v = 0
+    for (i = 1; i <= 4; i++) { d = index("0123456789abcdef", tolower(substr(h, i, 1))) - 1; v = v * 16 + d }
+    return v
+}
+function str(   c, cp, lo) {
+    p++
+    while (p <= n) {
+        if (match(substr(s, p, 512), plain)) { p += RLENGTH; if (p > n) break }
+        c = substr(s, p, 1)
+        if (c == "\"") { p++; return 1 }
+        if (c == "\\") {
+            c = substr(s, p + 1, 1)
+            if (c == "u") {
+                cp = hex4(substr(s, p + 2, 4))
+                if (cp < 0) return bad()
+                if (cp >= 55296 && cp <= 56319) {
+                    if (substr(s, p + 6, 2) != "\\u") return bad()
+                    lo = hex4(substr(s, p + 8, 4))
+                    if (lo < 56320 || lo > 57343) return bad()
+                    p += 12
+                } else if (cp >= 56320 && cp <= 57343) {
+                    return bad()
+                } else p += 6
+                continue
+            }
+            if (c == "" || index("\"\\/bfnrt", c) == 0) return bad()
+            p += 2
+            continue
+        }
+        return bad()
+    }
+    return bad()
+}
+function num() {
+    if (match(substr(s, p, 512), /^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][-+]?[0-9]+)?/) && RLENGTH > 0) {
+        p += RLENGTH
+        return 1
+    }
+    return bad()
+}
+function lit(w) {
+    if (substr(s, p, length(w)) != w) return bad()
+    p += length(w)
+    return 1
+}
+function val(d,   c) {
+    if (d > 200) return bad()
+    ws()
+    c = substr(s, p, 1)
+    if (c == "{") return obj(d)
+    if (c == "[") return arr(d)
+    if (c == "\"") return str()
+    if (c == "t") return lit("true")
+    if (c == "f") return lit("false")
+    if (c == "n") return lit("null")
+    if (c == "-" || (c >= "0" && c <= "9")) return num()
+    return bad()
+}
+function obj(d,   c) {
+    p++
+    ws()
+    if (substr(s, p, 1) == "}") { p++; return 1 }
+    while (1) {
+        ws()
+        if (substr(s, p, 1) != "\"" || !str()) return bad()
+        ws()
+        if (substr(s, p, 1) != ":") return bad()
+        p++
+        if (!val(d + 1)) return bad()
+        ws()
+        c = substr(s, p, 1)
+        p++
+        if (c == "}") return 1
+        if (c != ",") return bad()
+    }
+}
+function arr(d,   c) {
+    p++
+    ws()
+    if (substr(s, p, 1) == "]") { p++; return 1 }
+    while (1) {
+        if (!val(d + 1)) return bad()
+        ws()
+        c = substr(s, p, 1)
+        p++
+        if (c == "]") return 1
+        if (c != ",") return bad()
+    }
+}
+BEGIN {
+    ctl = ""
+    for (i = 1; i < 32; i++) ctl = ctl sprintf("%c", i)
+    plain = "^[^\"\\\\" ctl "]+"
+}
+{
+    s = $0
+    n = length(s)
+    p = 1
+    fail = 0
+    ws()
+    if (substr(s, p, 1) != "{" || !obj(0) || fail) exit 1
+    ws()
+    if (p <= n) exit 1
+    print s
+    exit 0
+}'
 
 # Who is acting, for the audit log: HOSTPILOT_ACTOR (e.g. "mcp") and HOSTPILOT_ACTOR_CLIENT
 # (e.g. "claude-code"). Only [A-Za-z0-9._:@/+-] are kept (others become _), max 64 chars,

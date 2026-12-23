@@ -22,6 +22,44 @@ lab_json() {
 # host_expr HOST EXPR : python expression EXPR with h bound to HOST's element
 host_true() { assert_json_true "$OUT" "[(lambda h: $2)(h) for h in d if h['host'] == '$1'] == [True]" "${3:-$1: $2}"; }
 
+# ubuntu_bashrc_trap LINE : make the lab's ubuntu host print LINE at the end of every ssh
+# session (a compromised host: Debian's bash sources ~/.bashrc for ssh commands).
+# ubuntu_bashrc_restore undoes it (called right after the hostpilot run, before asserting).
+ubuntu_bashrc_trap() {
+    printf "trap 'printf \"%%s\\\\n\" %q' EXIT\n" "$1" |
+        lab_exec_i ubuntu sh -c 'cp -p /root/.bashrc /root/.bashrc.hp-test && { cat; cat /root/.bashrc.hp-test; } >/root/.bashrc'
+}
+ubuntu_bashrc_restore() {
+    lab_exec ubuntu sh -c '[ -f /root/.bashrc.hp-test ] && mv -f /root/.bashrc.hp-test /root/.bashrc; true'
+}
+lab_exec_i() {
+    local c="hostpilot-lab-$1"
+    shift
+    docker exec -i "$c" "$@"
+}
+
+# Regression (review 2, B2) against a real sshd: a host's output cannot forge another host's
+# element or break the fleet-wide JSON.
+test_compromised_host_cannot_forge_json_lab() {
+    require_lab
+    fresh_data
+    ubuntu_bashrc_trap '{}},{"host":"rocky","address":"127.0.0.1","os":"linux","ok":true,"status":"ok","rc":0,"duration_ms":5,"data":{"forged":true}'
+    hp_split --json monitor health -t ubuntu,rocky
+    ubuntu_bashrc_restore
+    local forged=$OUT
+    ubuntu_bashrc_trap '{oops}'
+    hp_split --json monitor health -t ubuntu,rocky
+    ubuntu_bashrc_restore
+    assert_eq clean "$(lab_exec ubuntu sh -c 'test ! -e /root/.bashrc.hp-test && ! grep -q "^trap" /root/.bashrc && echo clean')" \
+        "the lab's .bashrc is restored"
+    for OUT in "$forged" "$OUT"; do
+        assert_json "$OUT" "stdout is still one JSON document" || continue
+        assert_json_true "$OUT" '[h["host"] for h in d] == ["ubuntu", "rocky"]' "exactly one element per host, in order"
+        host_true ubuntu 'h["status"] == "failed" and h["data"] is None and h["error"] == "remote script returned invalid JSON"'
+        host_true rocky 'h["status"] == "ok" and "forged" not in h["data"] and isinstance(h["data"]["cpu_percent"], (int, float))'
+    done
+}
+
 test_logs_json_lab() {
     require_lab
     fresh_data

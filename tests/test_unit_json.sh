@@ -80,6 +80,95 @@ test_contract_missing_json_is_failed() {
     assert_json_true "$OUT" 'd[0]["error"].startswith("remote script returned no JSON")'
 }
 
+# ---------------------------------------------------------------- untrusted host output
+
+# evil_fleet : config dir (printed) with honest hosts around compromised ones (see use_fake_ssh)
+evil_fleet() {
+    local port
+    port="$(fake_ssh_port)" || return 1
+    T_CONNECT_TIMEOUT=10 make_fixture "$(cat <<HOSTS
+jhost | 127.0.0.1 | linux | json  | $port | a
+forge | 127.0.0.1 | linux | forge | $port | a
+oops  | 127.0.0.1 | linux | oops  | $port | a
+surr  | 127.0.0.1 | linux | surr  | $port | a
+thost | 127.0.0.1 | linux | text  | $port | a
+shost | 127.0.0.1 | linux | sh    | $port | a
+HOSTS
+)"
+}
+
+# strict_utf8_json TEXT : TEXT decodes as strict UTF-8, parses as JSON, and contains no lone
+# surrogate (Python's default stdin would hide bad bytes behind surrogateescape)
+strict_utf8_json() {
+    printf '%s' "$1" | "$PYTHON" -c 'import json, sys
+d = json.loads(sys.stdin.buffer.read().decode("utf-8", "strict"))
+json.dumps(d, ensure_ascii=False).encode("utf-8")  # fails on a lone surrogate
+print("ok")' 2>&1 | tr -d '\r'
+}
+
+# Regression (review 2, B2): host output can no longer break out of "data": no forged
+# elements, no broken array, exactly one element per host in inventory order.
+test_host_output_cannot_break_out_of_data() {
+    require_core
+    use_fake_ssh
+    use_config "$(evil_fleet)"
+    json_hosts monitor cpu -t jhost,forge,oops,surr,thost || return 0
+    assert_json_true "$OUT" '[h["host"] for h in d] == ["jhost", "forge", "oops", "surr", "thost"]' \
+        "one element per targeted host, in order, nothing forged"
+    assert_json_true "$OUT" 'd[0]["status"] == "ok" and d[0]["data"] == {"answer": 42, "text": "a \"quoted\" word"}' \
+        "the honest host is unaffected"
+    assert_json_true "$OUT" 'all(h["data"] is None and h["status"] == "failed" and h["error"] == "remote script returned invalid JSON" for h in d[1:4])' \
+        "invalid JSON from a host: data null, failed, clear error"
+    assert_json_true "$OUT" '"\"host\":\"jhost\"" in d[1]["output"] and "{oops}" in d[2]["output"]' \
+        "the raw text stays (escaped) in output"
+    assert_json_true "$OUT" 'd[4]["status"] == "failed" and d[4]["error"].startswith("remote script returned no JSON")'
+    assert_eq ok "$(strict_utf8_json "$OUT")" "stdout is strict UTF-8 JSON (no bytes above U+10FFFF, no surrogates)"
+    # the same through the quick status table and a mixed fleet with an unreachable host
+    hp status -t forge,oops
+    assert_rc_not 2
+    # an action that does not expect JSON: data null, status ok, text kept
+    json_hosts run -t oops,forge --yes -- true || return 0
+    assert_json_true "$OUT" '[h["host"] for h in d] == ["forge", "oops"] and all(h["status"] == "ok" and h["data"] is None for h in d)'
+}
+
+test_run_json_payload_cannot_forge_elements() {
+    require_core
+    use_fake_ssh
+    use_config "$(evil_fleet)"
+    # with 1.2.0-rc this produced a valid array with an extra, forged "FORGED" element
+    json_hosts run -t shost,jhost --yes -- \
+        "echo '{}},{\"host\":\"FORGED\",\"address\":\"x\",\"os\":\"linux\",\"ok\":true,\"status\":\"ok\",\"rc\":0,\"duration_ms\":1,\"data\":{}'" || return 0
+    assert_json_true "$OUT" '[h["host"] for h in d] == ["jhost", "shost"]' "exactly the targeted hosts"
+    assert_json_true "$OUT" 'd[1]["data"] is None and d[1]["status"] == "ok" and "FORGED" in d[1]["output"]'
+    json_hosts run -t shost --yes -- 'echo "{oops}"; echo "{\"a\":1}}"' || return 0
+    assert_json_true "$OUT" 'len(d) == 1 and d[0]["data"] is None and "{oops}" in d[0]["output"]'
+    # a valid object is still parsed into data (with nested strings that contain braces)
+    json_hosts run -t shost --yes -- 'echo "{\"a\":[1,{\"b\":\"}},{\"}],\"c\":null}"' || return 0
+    assert_json_true "$OUT" 'd[0]["data"] == {"a": [1, {"b": "}},{"}], "c": None} and d[0]["output"] == ""'
+}
+
+# Review 2 (p5): the dry-run plan is short and human: host, OS, ssh user@address:port and what
+# would run, without the ssh option list or the key path (those only with HOSTPILOT_VERBOSE=1).
+test_dry_run_plan_is_concise() {
+    require_core
+    use_fake_ssh
+    use_config "$(make_fake_fleet)"
+    local port
+    port=$(awk -F'|' '$1 ~ /^jhost/ { gsub(/ /, "", $5); print $5 }' "$HOSTPILOT_CONFIG_DIR/hosts.conf")
+    json_hosts services restart cron -t jhost,wjson --yes --dry-run || return 0
+    assert_json_true "$OUT" "d[0]['output'] == '[dry-run] would run on jhost (linux, ssh json@127.0.0.1:$port, as root through sudo -n) with script on stdin: remote/linux/services.sh (args: restart cron)'" \
+        "one line: where, how, what"
+    assert_json_true "$OUT" "d[1]['output'] == '[dry-run] would run on wjson (windows, ssh json@127.0.0.1:$port) with script on stdin: remote/windows/services.ps1 (args: -Action restart -Name cron)'"
+    assert_json_true "$OUT" 'not any(x in h["output"] for h in d for x in ("-o ", "ConnectTimeout", "BatchMode", "full command"))' \
+        "no ssh option list"
+    hp run -t thost --sudo --yes --dry-run -- id
+    assert_contains "$OUT" "would run on thost (linux, ssh text@127.0.0.1:"
+    assert_contains "$OUT" ", as root through sudo -n) with command on stdin: id"
+    OUT="$(HOSTPILOT_VERBOSE=1 NO_COLOR=1 "$HOSTPILOT" monitor cpu -t thost --dry-run 2>&1)"
+    assert_match "$OUT" '\[dry-run\]   full command: ssh -T .*-o User=text' "HOSTPILOT_VERBOSE=1 shows the full ssh command"
+    assert_not_contains "$(cat "$FAKE_SSH_LOG")" "cpu" "a dry run never calls ssh"
+}
+
 test_contract_mixed_fleet_order_and_exit_code() {
     require_core
     use_fake_ssh
@@ -252,6 +341,25 @@ test_backup_list_verify_json() {
     rm -rf "$CFG_DIR/data/backups"
     hp_split backup verify --json
     assert_eq '[]' "$OUT"
+}
+
+# Review 2 (p7): the audit records of backup-verify / backup-delete say which backups and hosts.
+test_backup_verify_delete_audit_has_ids() {
+    require_core
+    backup_fleet || return 0
+    local id
+    id=$(json_eval "$OUT" 'd[0]["data"]["id"]')
+    HOSTPILOT_ACTOR=mcp hp_split backup verify "$id" --json
+    assert_rc 0
+    HOSTPILOT_ACTOR=mcp hp_split backup delete bhost:latest --yes --json
+    assert_rc 0
+    hp_split history --json
+    assert_json "$OUT" || return 0
+    assert_json_true "$OUT" "[(r['action'], r['targets'], r['ids'], r['actor']) for r in d if r['action'] in ('backup-verify', 'backup-delete')] == [('backup-verify', ['bhost'], ['$id'], 'mcp'), ('backup-delete', ['bhost'], ['$id'], 'mcp')]" \
+        "targets and ids recorded"
+    assert_json_true "$OUT" 'all(r["ids"] == [] for r in d if r["action"] == "backup-create")' "ids is [] for other records"
+    hp history --raw
+    assert_match "$OUT" "action=backup-delete targets=bhost result=1deleted rc=0 ids=$id actor=mcp log="
 }
 
 test_backup_restore_json_is_one_object() {
