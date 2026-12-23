@@ -63,7 +63,7 @@ Every action runs on many hosts **in parallel** and ends with a per-host result 
 
 ```mermaid
 flowchart LR
-    A["🤖 AI assistant<br/>Claude · Codex · Cursor<br/>VS Code · Gemini · ..."] <-- "MCP<br/>(stdio or HTTP)" --> M["hostpilot-mcp<br/>policy · confirmations · sanitizer"]
+    A["🤖 AI assistant<br/>Claude · Codex · Cursor<br/>VS Code · Gemini · ..."] <-- "MCP<br/>(stdio or HTTP)" --> M["hostpilot-mcp<br/>policy · confirmations<br/>sanitizer · audit"]
     M -- "--json" --> C["hostpilot CLI"]
     C -- "SSH" --> L["🐧 Linux servers"]
     C -- "SSH" --> W["🪟 Windows servers"]

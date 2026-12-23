@@ -73,11 +73,24 @@
           "description": "Set to 1 to register the state-changing tools (services, updates, reboot, backups). Off by default.",
           "format": "boolean",
           "default": "0",
-          "choices": ["0", "1"]
+          "choices": [
+            "0",
+            "1"
+          ]
         },
         {
           "name": "HOSTPILOT_MCP_WRITE_TARGETS",
           "description": "Target expression of the hosts the write tools may touch (defaults to HOSTPILOT_MCP_TARGETS)"
+        },
+        {
+          "name": "HOSTPILOT_MCP_CONFIRM_DIALOG",
+          "description": "Set to 0 for headless clients that cannot show the confirmation dialog: writes then need only the plan + confirmation token. On by default.",
+          "format": "boolean",
+          "default": "1",
+          "choices": [
+            "0",
+            "1"
+          ]
         }
       ]
     }
