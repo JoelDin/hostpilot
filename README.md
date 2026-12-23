@@ -63,7 +63,7 @@ Every action runs on many hosts **in parallel** and ends with a per-host result 
 
 ```mermaid
 flowchart LR
-    A["🤖 AI assistant<br/>Claude · Codex · Cursor<br/>VS Code · Gemini · ..."] <-- "MCP<br/>(stdio or HTTP)" --> M["hostpilot-mcp<br/>policy · confirmations<br/>sanitizer"]
+    A["🤖 AI assistant<br/>Claude · Codex · Cursor<br/>VS Code · Gemini · ..."] <-- "MCP<br/>(stdio or HTTP)" --> M["hostpilot-mcp<br/>policy · confirmations · sanitizer"]
     M -- "--json" --> C["hostpilot CLI"]
     C -- "SSH" --> L["🐧 Linux servers"]
     C -- "SSH" --> W["🪟 Windows servers"]
@@ -95,7 +95,7 @@ Then ask things like *"Give me a health report of production"*, *"Why is db01 sl
 | 🧼 **Untrusted output** | What comes back from servers is sanitized, size-capped and labelled as data, not instructions. |
 | 📜 **Audited** | Every call lands in hostpilot's audit log with `actor=mcp` and the client's name. |
 
-📖 **Full guide:** [docs/mcp.md](docs/mcp.md): per-client setup, Docker, Windows/macOS notes, all tools, the safety model and troubleshooting.
+📖 **Full guide:** [docs/mcp.md](docs/mcp.md): per-client setup, Docker, Windows/macOS notes, all tools, the safety model and troubleshooting. Found a security issue? See [SECURITY.md](SECURITY.md).
 
 ## Requirements
 
