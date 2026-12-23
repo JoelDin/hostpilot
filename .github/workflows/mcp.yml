@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   lint:
-    name: Lint (ruff)
+    name: Lint (ruff, pyright)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -24,6 +24,8 @@ jobs:
         run: uv run --frozen ruff check .
       - name: ruff format
         run: uv run --frozen ruff format --check .
+      - name: pyright (basic, mcp/src)
+        run: uv run --frozen pyright
 
   unit:
     name: Unit tests (${{ matrix.os }}, Python ${{ matrix.python }})

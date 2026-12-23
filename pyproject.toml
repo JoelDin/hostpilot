@@ -39,6 +39,7 @@ hostpilot = "hostpilot_mcp.launcher:main"
 
 [dependency-groups]
 dev = [
+    "pyright>=1.1.414",
     "pytest>=8.3",
     "ruff>=0.8",
 ]
@@ -69,6 +70,7 @@ include = [
     "/LICENSE",
     "/README.md",
     "/CHANGELOG.md",
+    "/SECURITY.md",
     "/pyproject.toml",
 ]
 
@@ -92,3 +94,10 @@ ignore = ["E501"]  # line length is handled by ruff format; long strings are fin
 
 [tool.ruff.lint.isort]
 known-first-party = ["hostpilot_mcp"]
+
+[tool.pyright]
+include = ["mcp/src"]
+pythonVersion = "3.11"
+typeCheckingMode = "basic"
+venvPath = "."
+venv = ".venv"
