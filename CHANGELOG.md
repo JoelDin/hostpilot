@@ -4,7 +4,7 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
-## [1.2.0] - unreleased
+## [1.2.0] - 2026-12-23
 
 The headline of this release is **`hostpilot-mcp`**, a [Model Context Protocol](https://modelcontextprotocol.io)
 server that lets AI assistants inspect your fleet through hostpilot and, only when you allow
