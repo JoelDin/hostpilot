@@ -1,0 +1,108 @@
+name: MCP server
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mcp-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - name: ruff check
+        run: uv run --frozen ruff check .
+      - name: ruff format
+        run: uv run --frozen ruff format --check .
+
+  unit:
+    name: Unit tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install bash >= 4.4 (macOS ships 3.2)
+        if: runner.os == 'macOS'
+        run: brew install bash
+      - name: pytest (unit, fake hostpilot CLI)
+        run: uv run --frozen pytest -m "not integration" -v
+
+  integration:
+    name: Integration (docker lab) + Inspector smoke
+    runs-on: ubuntu-latest
+    needs: unit
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Start lab
+        run: tests/lab/lab.sh up
+      - name: pytest (integration)
+        run: uv run --frozen pytest -m integration -v
+      - name: MCP Inspector smoke (fake CLI)
+        run: mcp/tests/smoke_inspector.sh
+      - name: MCP Inspector smoke (lab)
+        run: mcp/tests/smoke_inspector.sh --lab
+      - name: Lab container logs
+        if: failure()
+        run: |
+          docker logs hostpilot-lab-ubuntu || true
+          docker logs hostpilot-lab-rocky || true
+      - name: Stop lab
+        if: always()
+        run: tests/lab/lab.sh down
+
+  package:
+    name: Build and install the wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # full clone, so `uvx --from git+file://` can clone it
+      - uses: astral-sh/setup-uv@v10
+      - name: Build sdist + wheel (the wheel is built from the sdist)
+        run: uv build
+      - name: Wheel bundles the CLI
+        run: |
+          unzip -l dist/*.whl | grep -q 'hostpilot_mcp/_bundled/hostpilot$'
+          unzip -l dist/*.whl | grep -q 'hostpilot_mcp/_bundled/lib/common.sh$'
+          unzip -l dist/*.whl | grep -q 'hostpilot_mcp/_bundled/remote/linux/update.sh$'
+      - name: Run from the wheel with uvx
+        run: |
+          whl=$(ls dist/*.whl)
+          uvx --from "$whl" hostpilot-mcp --version
+          uvx --from "$whl" hostpilot version
+      - name: Install the wheel in a clean venv and run doctor
+        run: |
+          uv venv /tmp/wheel-venv
+          VIRTUAL_ENV=/tmp/wheel-venv uv pip install dist/*.whl
+          cd /tmp
+          export HOSTPILOT_CONFIG_DIR=/tmp/hp-config
+          /tmp/wheel-venv/bin/hostpilot version | grep -qx "hostpilot $(/tmp/wheel-venv/bin/hostpilot-mcp --version | cut -d' ' -f2)"
+          /tmp/wheel-venv/bin/hostpilot init
+          /tmp/wheel-venv/bin/hostpilot-mcp doctor
+      - name: Install from git (uvx --from git+file://)
+        run: uvx --no-cache --from "git+file://$PWD" hostpilot-mcp --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-dist
+          path: dist/
