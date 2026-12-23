@@ -28,11 +28,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     runner = CliRunner(os.environ.get("HOSTPILOT_BIN", ""), os.environ.get("HOSTPILOT_BASH", ""))
     env = child_env(os.environ)
     try:
-        cmd = [*runner.base_argv(), *args]
+        cmd, boot_env = runner.command(args)
         bash = runner.bash_info()
     except CliNotFoundError as exc:
         print(f"hostpilot: error: {exc}", file=sys.stderr)
         return 2
+    env.update(boot_env)
     if bash is not None and bash.kind == "wsl":
         forward_to_wsl(env)
     if bash is not None and bash.kind == "gitbash":

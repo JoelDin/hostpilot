@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -290,3 +291,46 @@ async def test_real_cli_passes_command_verbatim(tmp_path: Path) -> None:
     (host,) = json.loads(res.stdout)
     assert host["status"] == "would_run"
     assert host["output"].endswith(f"with command on stdin: {TRICKY}")
+
+
+ARGV_CASES = [
+    TRICKY,
+    "",
+    "  two  spaces  ",
+    "tab\there",
+    "new\nline",
+    "it's",
+    'say "hi"',
+    "trailing\\",
+    "\\\\server\\share",
+    "*",
+    "$IFS",
+    "--",
+    "ñandú ✓ 日本",
+]
+
+
+def test_bootstrap_passes_every_argument_verbatim(tmp_path: Path) -> None:
+    """The Windows bootstrap (argv in HOSTPILOT_BOOT, fixed text on the command line) hands every
+    argument to the script unchanged; checked with a real bash on every OS."""
+    try:
+        bash = cli_runner.find_bash()
+    except CliNotFoundError:
+        pytest.skip("no bash")
+    script = tmp_path / "printargs"
+    script.write_bytes(
+        b'for a in "$@"; do printf "%s\\0" "$a"; done\nprintf "%s" "${HOSTPILOT_BOOT-unset}" >&2\n'
+    )
+    path = script.as_posix()
+    if bash.kind == "wsl":
+        path = cli_runner._wsl_path(script)
+    argv, extra = cli_runner.bootstrap_command(bash.argv, path, ARGV_CASES)
+    assert argv[-1] == cli_runner.WINDOWS_BOOTSTRAP
+    env = {**os.environ, **extra}
+    if bash.kind == "gitbash":
+        cli_runner.git_bash_env(env)
+    if bash.kind == "wsl":
+        cli_runner.forward_to_wsl(env)
+    out = subprocess.run(argv, env=env, capture_output=True, check=True, timeout=60)
+    assert out.stdout.decode("utf-8").split("\0")[:-1] == ARGV_CASES
+    assert out.stderr.decode() == "unset"  # the bootstrap does not leak into hostpilot's environment

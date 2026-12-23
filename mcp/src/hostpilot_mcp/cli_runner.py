@@ -14,6 +14,7 @@ import functools
 import logging
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -268,6 +269,24 @@ def forward_to_wsl(env: dict[str, str]) -> None:
     env["WSLENV"] = ":".join(filter(None, [env.get("WSLENV", ""), *spec]))
 
 
+# The only text that crosses the Windows command line. Windows passes argv as ONE string that the
+# MSYS/Cygwin runtime re-parses with its own rules (it also honours single quotes and treats
+# backslashes differently from Python's list2cmdline), so arbitrary arguments such as a
+# run_command command would arrive split or altered. Environment variables arrive byte for byte,
+# so the real argv travels, already quoted for bash, in HOSTPILOT_BOOT. This string has no quotes
+# or backslashes; IFS= and set -f stop $HOSTPILOT_BOOT from being split or globbed before eval.
+WINDOWS_BOOTSTRAP = "IFS=; set -f; eval $HOSTPILOT_BOOT"
+
+
+def bootstrap_command(
+    bash_argv: Sequence[str], script: str, args: Sequence[str]
+) -> tuple[list[str], dict[str, str]]:
+    """argv + extra environment that run ``bash SCRIPT ARGS`` without putting ARGS on the command line."""
+    words = " ".join(shlex.quote(a) for a in [script, *args])
+    boot = f'unset IFS HOSTPILOT_BOOT; set +f; exec "$BASH" {words}'
+    return [*bash_argv, "-c", WINDOWS_BOOTSTRAP], {"HOSTPILOT_BOOT": boot}
+
+
 # --------------------------------------------------------------------------------------------
 # Running
 
@@ -328,10 +347,23 @@ class CliRunner:
             return [*bash.argv, str(script).replace("\\", "/")]
         return [*bash.argv, str(script)]
 
-    def build_env(self, client: str = "") -> dict[str, str]:
+    def command(self, args: Sequence[str]) -> tuple[list[str], dict[str, str]]:
+        """argv that runs ``hostpilot ARGS`` on this OS, plus environment it needs.
+
+        On Windows the arguments travel in the environment (see :data:`WINDOWS_BOOTSTRAP`).
+        """
+        script = self.script
+        if script.suffix == ".py" or not IS_WINDOWS:
+            return [*self.base_argv(), *args], {}
+        bash = find_bash(self._bash)
+        path = _wsl_path(script) if bash.kind == "wsl" else str(script).replace("\\", "/")
+        return bootstrap_command(bash.argv, path, args)
+
+    def build_env(self, client: str = "", extra: Mapping[str, str] | None = None) -> dict[str, str]:
         """Environment for a run: no colors, actor tagging for the audit log, forced progress."""
         env = child_env(os.environ)
         env.update(self.extra_env)
+        env.update(extra or {})
         env.update({"NO_COLOR": "1", "HOSTPILOT_ACTOR": "mcp", "HOSTPILOT_PROGRESS": "1", "TERM": "dumb"})
         if client:
             env["HOSTPILOT_ACTOR_CLIENT"] = re.sub(r"[^A-Za-z0-9._-]", "_", client)[:64]
@@ -363,9 +395,9 @@ class CliRunner:
             CliNotFoundError: bash/hostpilot missing.
             CliTimeoutError: the timeout expired (the process tree was killed).
         """
-        argv = [*self.base_argv(), *args]
-        env = self.build_env(client)
-        log.debug("run: %s", argv)
+        argv, boot_env = self.command(args)
+        env = self.build_env(client, boot_env)
+        log.debug("run: %s %s", argv, boot_env.get("HOSTPILOT_BOOT", ""))
         kwargs: dict[str, object] = {}
         if IS_WINDOWS:
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
