@@ -1,0 +1,359 @@
+"""Glue between MCP tools and the hostpilot CLI: run, map exit codes, sanitize, shape results."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from mcp.server.mcpserver import (
+    AcceptedElicitation,
+    CancelledElicitation,
+    Context,
+    DeclinedElicitation,
+    ElicitationResult,
+)
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import CallToolResult, TextContent
+from pydantic import BaseModel
+
+from hostpilot_mcp.cli_runner import CliNotFoundError, CliResult, CliRunner, CliTimeoutError
+from hostpilot_mcp.config import Settings
+from hostpilot_mcp.confirm import Confirmation, NotAsked
+from hostpilot_mcp.models import ActionResult, FleetResult, HostResult, Summary
+from hostpilot_mcp.safety import Host, Policy, TokenManager
+from hostpilot_mcp.sanitize import UNTRUSTED_NOTE, Budget, clean, clean_data, truncate_data, truncate_tail
+
+log = logging.getLogger("hostpilot_mcp")
+
+# Exit codes of the hostpilot CLI.
+RC_OK, RC_SOME_FAILED, RC_USAGE, RC_NONE_REACHABLE = 0, 1, 2, 3
+MAX_CONCURRENT_RUNS = 4
+
+
+def client_name(ctx: Context | None) -> str:
+    """The MCP client's self-reported name, if any (for the audit log; not an identity)."""
+    if ctx is None:
+        return ""
+    try:
+        params = ctx.session.client_params
+    except (ValueError, AttributeError):
+        return ""
+    info = getattr(params, "client_info", None) if params else None
+    return str(getattr(info, "name", "") or "")
+
+
+def to_call_result(model: BaseModel, untrusted: bool = True) -> CallToolResult:
+    """Structured content + a JSON text block (prefixed with the untrusted-data note)."""
+    data = model.model_dump(mode="json")
+    text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    if untrusted:
+        text = f"{UNTRUSTED_NOTE}\n{text}"
+    return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=data)
+
+
+def with_flags(args: Sequence[str], *flags: str) -> list[str]:
+    """Insert ``flags`` before a ``--`` separator (so they never become part of a remote command)."""
+    out = list(args)
+    idx = out.index("--") if "--" in out else len(out)
+    return [*out[:idx], *flags, *out[idx:]]
+
+
+def _int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def host_result(obj: Mapping[str, Any], share: int) -> HostResult:
+    """Normalize one per-host JSON element of the CLI (§3 contract, tolerant of older output)."""
+    ok = bool(obj.get("ok"))
+    error = clean(str(obj.get("error") or ""))
+    status = str(obj.get("status") or "")
+    if not status:
+        status = "ok" if ok else ("unreachable" if error == "unreachable" else "failed")
+    rc = _int(obj.get("rc", obj.get("exit_code", 0 if ok else 1)))
+    data, dropped_data = truncate_data(clean_data(obj.get("data")), share)
+    data_len = len(json.dumps(data, ensure_ascii=False)) if data is not None else 0
+    output, dropped_out = truncate_tail(clean(str(obj.get("output") or "")), max(200, share - data_len))
+    error, dropped_err = truncate_tail(error, 1000)
+    dropped = dropped_data + dropped_out + dropped_err
+    return HostResult(
+        host=clean(str(obj.get("host") or obj.get("target") or obj.get("name") or "")),
+        address=clean(str(obj.get("address") or "")),
+        os=clean(str(obj.get("os") or "")),
+        ok=ok,
+        status=status,
+        rc=rc,
+        duration_ms=_int(obj.get("duration_ms")),
+        data=data,
+        output=output,
+        error=error,
+        truncated=dropped > 0,
+        truncated_chars=dropped,
+    )
+
+
+def summarize(hosts: Sequence[HostResult]) -> Summary:
+    """Count hosts per status."""
+    s = Summary(total=len(hosts))
+    for h in hosts:
+        if h.status == "would_run":
+            s.would_run += 1
+        elif h.status == "unreachable":
+            s.unreachable += 1
+        elif h.ok:
+            s.ok += 1
+        else:
+            s.failed += 1
+    return s
+
+
+def describe(summary: Summary, rc: int) -> str:
+    """One-line human summary of a run."""
+    if rc == RC_NONE_REACHABLE:
+        return f"No host was reachable ({summary.unreachable} of {summary.total} unreachable): check the network/SSH."
+    parts = [
+        f"{n} {label}"
+        for n, label in (
+            (summary.ok, "ok"),
+            (summary.failed, "failed"),
+            (summary.unreachable, "unreachable"),
+            (summary.would_run, "would run"),
+        )
+        if n
+    ]
+    return f"{summary.total} host(s): " + (", ".join(parts) or "nothing to report")
+
+
+@dataclass
+class Hostpilot:
+    """Everything a tool needs: settings, the CLI runner, the policy and the token store."""
+
+    settings: Settings
+    runner: CliRunner
+    policy: Policy
+    tokens: TokenManager = field(default_factory=TokenManager)
+    # Rate limit: at most this many hostpilot processes at once (each one may fan out over SSH).
+    limiter: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(MAX_CONCURRENT_RUNS))
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> Hostpilot:
+        runner = CliRunner(settings.hostpilot_bin, settings.bash, settings.config_dir)
+        policy = Policy(
+            targets=settings.targets,
+            write_targets=settings.effective_write_targets,
+            allow_write=settings.allow_write,
+            allow_run=settings.allow_run,
+            allow_restore_in_place=settings.allow_restore_in_place,
+        )
+        return cls(settings, runner, policy)
+
+    # ---- running -------------------------------------------------------------------------
+
+    async def run(self, args: Sequence[str], ctx: Context | None, *, long: bool = False) -> CliResult:
+        """Run the CLI, map launch failures/timeouts to ToolError and exit code 2 to ToolError."""
+
+        async def progress(done: int, total: int, message: str) -> None:
+            if ctx is not None:
+                await ctx.report_progress(done, total, clean(message)[:200])
+
+        timeout = self.settings.long_timeout if long else self.settings.timeout
+        client = client_name(ctx)
+        started = time.monotonic()
+        try:
+            async with self.limiter:
+                res = await self.runner.run(args, timeout=timeout, client=client, on_progress=progress)
+        except (CliNotFoundError, CliTimeoutError) as exc:
+            log.warning("hostpilot %s failed: %s", " ".join(args), exc)
+            raise ToolError(str(exc)) from None
+        # Audit trail on stderr (the CLI also writes its own audit log with actor=mcp).
+        log.info(
+            "hostpilot %s -> rc=%d in %.1fs (client=%s)",
+            " ".join(args),
+            res.rc,
+            time.monotonic() - started,
+            client or "?",
+        )
+        if res.rc == RC_USAGE:
+            raise ToolError(f"hostpilot rejected the request: {clean(res.error_message())}")
+        if res.rc not in (RC_OK, RC_SOME_FAILED, RC_NONE_REACHABLE):
+            raise ToolError(f"hostpilot failed (exit code {res.rc}): {clean(res.error_message())}")
+        return res
+
+    async def run_json(
+        self, args: Sequence[str], ctx: Context | None, *, long: bool = False
+    ) -> tuple[Any, int]:
+        """Run with ``--json`` and parse stdout."""
+        res = await self.run(with_flags(args, "--json"), ctx, long=long)
+        out = res.stdout.strip()
+        try:
+            return json.loads(out), res.rc
+        except json.JSONDecodeError:
+            snippet = clean(out[:300]) or clean(res.error_message())
+            raise ToolError(
+                f"hostpilot did not return valid JSON (exit code {res.rc}); is the CLI version 1.2.0 or newer? "
+                f"Output started with: {snippet!r}"
+            ) from None
+
+    async def inventory(self, ctx: Context | None = None) -> list[Host]:
+        """The full inventory (``hosts list --json``)."""
+        payload, _ = await self.run_json(["hosts", "list"], ctx)
+        if not isinstance(payload, list):
+            raise ToolError("unexpected 'hosts list --json' output (not a list)")
+        return [Host.from_json(o) for o in payload if isinstance(o, dict) and o.get("name")]
+
+    # ---- shaping -------------------------------------------------------------------------
+
+    def host_results(self, payload: Any) -> tuple[list[HostResult], int]:
+        """Per-host results from a CLI JSON payload (list of hosts, or one object), budgeted."""
+        items: list[Mapping[str, Any]]
+        if isinstance(payload, list):
+            items = [o for o in payload if isinstance(o, dict)]
+        elif isinstance(payload, dict):
+            inner = payload.get("results") or payload.get("hosts")
+            items = [o for o in inner if isinstance(o, dict)] if isinstance(inner, list) else [payload]
+        else:
+            items = []
+        share = Budget(self.settings.max_output_chars, len(items)).per_part
+        results = [host_result(o, share) for o in items]
+        return results, sum(r.truncated_chars for r in results)
+
+    def fleet(self, action: str, payload: Any, rc: int) -> FleetResult:
+        """A :class:`FleetResult` from a host-command payload."""
+        hosts, dropped = self.host_results(payload)
+        summary = summarize(hosts)
+        return FleetResult(
+            action=action,
+            targets=[h.host for h in hosts],
+            exit_code=rc,
+            summary=summary,
+            message=describe(summary, rc),
+            hosts=hosts,
+            truncated=dropped > 0,
+            truncated_chars=dropped,
+        )
+
+    async def read(
+        self, action: str, args: Sequence[str], targets: list[str], ctx: Context | None, *, long: bool = False
+    ) -> CallToolResult:
+        """Run a read-only host command on explicit, already-checked host names."""
+        payload, rc = await self.run_json([*args, "-t", ",".join(targets)], ctx, long=long)
+        return to_call_result(self.fleet(action, payload, rc))
+
+    # ---- write flow ----------------------------------------------------------------------
+
+    async def plan(
+        self,
+        tool: str,
+        args: Mapping[str, Any],
+        hosts: list[str],
+        cli_args: Sequence[str],
+        what: str,
+        ctx: Context | None,
+    ) -> CallToolResult:
+        """Step 1 of a write tool: dry run, then a confirmation token. Nothing is executed."""
+        payload, rc = await self.run_json(with_flags(cli_args, "--dry-run"), ctx)
+        plan, dropped = self.host_results(payload)
+        summary_line = f"{what} on {len(hosts)} host(s): {', '.join(hosts)}"
+        token = self.tokens.issue(tool, args, hosts, summary_line)
+        result = ActionResult(
+            status="confirmation_required",
+            tool=tool,
+            message=(
+                f"Nothing was executed. Plan: {summary_line}. Show this plan to the user and ask for approval; "
+                f"if approved, call {tool} again with exactly the same arguments plus "
+                f"confirmation_token. The token is single-use and expires in {self.tokens.ttl}s."
+            ),
+            targets=hosts,
+            confirmation_token=token,
+            expires_in_seconds=self.tokens.ttl,
+            plan=plan,
+            summary=summarize(plan),
+            exit_code=rc,
+            truncated=dropped > 0,
+            truncated_chars=dropped,
+        )
+        return to_call_result(result)
+
+    def cancelled(self, tool: str, hosts: list[str], reason: str) -> CallToolResult:
+        """Result when the user declined the confirmation dialog."""
+        return to_call_result(
+            ActionResult(
+                status="cancelled",
+                tool=tool,
+                targets=hosts,
+                message=f"Nothing was executed: {reason}. Do not retry unless the user asks again.",
+            ),
+            untrusted=False,
+        )
+
+    async def execute(
+        self,
+        tool: str,
+        hosts: list[str],
+        cli_args: Sequence[str],
+        ctx: Context | None,
+        *,
+        long: bool,
+        confirmed_by_user: bool,
+    ) -> CallToolResult:
+        """Step 2 of a write tool (token already consumed): run for real with ``--yes``."""
+        payload, rc = await self.run_json(with_flags(cli_args, "--yes"), ctx, long=long)
+        results, dropped = self.host_results(payload)
+        summary = summarize(results)
+        how = (
+            "confirmed by the user in the client's dialog"
+            if confirmed_by_user
+            else "confirmed with the plan token"
+        )
+        return to_call_result(
+            ActionResult(
+                status="executed",
+                tool=tool,
+                message=f"Executed ({how}). {describe(summary, rc)}",
+                targets=hosts,
+                hosts=results,
+                summary=summary,
+                exit_code=rc,
+                truncated=dropped > 0,
+                truncated_chars=dropped,
+            )
+        )
+
+    async def write(
+        self,
+        tool: str,
+        args: Mapping[str, Any],
+        hosts: list[str],
+        cli_args: Sequence[str],
+        what: str,
+        ctx: Context | None,
+        confirmation: ElicitationResult[Confirmation] | None,
+        *,
+        long: bool = False,
+    ) -> CallToolResult:
+        """The plan -> confirm -> apply flow shared by every state-changing tool.
+
+        ``args`` are the tool's own arguments (including ``confirmation_token``); ``hosts`` the
+        resolved, policy-checked host names; ``confirmation`` the resolver's outcome.
+        """
+        token = str(args.get("confirmation_token") or "")
+        if not token:
+            return await self.plan(tool, args, hosts, cli_args, what, ctx)
+        self.tokens.check(tool, args, hosts, token)
+        asked = isinstance(confirmation, AcceptedElicitation) and not isinstance(confirmation.data, NotAsked)
+        declined = isinstance(confirmation, DeclinedElicitation | CancelledElicitation) or (
+            asked and isinstance(confirmation, AcceptedElicitation) and not confirmation.data.confirm
+        )
+        self.tokens.consume(tool, args, hosts, token)
+        if declined:
+            log.info("%s: the user declined the confirmation dialog", tool)
+            return self.cancelled(tool, hosts, "the user declined the confirmation")
+        log.info("%s: executing on %s", tool, ",".join(hosts))
+        return await self.execute(tool, hosts, cli_args, ctx, long=long, confirmed_by_user=asked)
