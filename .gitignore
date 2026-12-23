@@ -20,3 +20,14 @@ secrets
 .DS_Store
 .vscode/
 .idea/
+
+# Python (MCP server)
+__pycache__/
+*.py[cod]
+.venv/
+/dist/
+/build/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+/mcp/src/hostpilot_mcp/_bundled/

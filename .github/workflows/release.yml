@@ -1,0 +1,124 @@
+name: Release
+
+# On a v* tag:
+#   1. dist          build the wheel + sdist with uv, smoke-test them and attach them to the
+#                    GitHub Release (created if it does not exist yet).
+#   2. mcp-registry  publish server.json to the official MCP Registry.
+# The container image is built and pushed by docker.yml on the same tag.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)publish, e.g. v1.2.0"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  dist:
+    name: Build wheel + sdist and attach to the release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: astral-sh/setup-uv@v10.4.2
+
+      - name: Check that the tag matches every version string
+        run: |
+          v=${TAG#v}
+          py=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
+          cli=$(sed -n 's/^HP_VERSION="\(.*\)"/\1/p' lib/common.sh)
+          reg=$(jq -r .version server.json)
+          echo "tag=$v pyproject=$py cli=$cli server.json=$reg"
+          test "$v" = "$py" && test "$v" = "$cli" && test "$v" = "$reg" \
+            || { echo "::error::version mismatch"; exit 1; }
+
+      - name: Build (sdist, then the wheel from the sdist)
+        run: uv build --out-dir dist
+
+      - name: Smoke test the wheel
+        run: |
+          whl=$(ls dist/*.whl)
+          uvx --from "$whl" hostpilot-mcp --version
+          uvx --from "$whl" hostpilot version
+
+      - name: Checksums
+        run: cd dist && sha256sum -- * > SHA256SUMS
+
+      - name: Create or update the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=${TAG#v}
+          # Release notes: the CHANGELOG section of this version, if there is one.
+          awk -v v="$v" '
+            $0 ~ "^## \\[" v "\\]" {on=1; next}
+            on && /^## \[/ {exit}
+            on {print}
+          ' CHANGELOG.md > notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          elif [ -s notes.md ]; then
+            gh release create "$TAG" dist/* --verify-tag --title "hostpilot $v" --notes-file notes.md
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "hostpilot $v" --generate-notes
+          fi
+
+  mcp-registry:
+    name: Publish server.json to the MCP Registry
+    needs: dist
+    runs-on: ubuntu-latest
+    # The MCP Registry stores metadata only and verifies that the package it points to is
+    # PUBLIC: for our OCI package it pulls ghcr.io/joeldin/hostpilot-mcp:<version> and checks
+    # the io.modelcontextprotocol.server.name label. New GHCR packages are private by default,
+    # so the first release fails here until the package is made public once
+    # (GitHub > Packages > hostpilot-mcp > Package settings > Change visibility > Public).
+    # Then re-run this job (or the workflow with the tag as input). A failure here must not
+    # fail the release, hence continue-on-error.
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write   # mcp-publisher login github-oidc
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.41
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Wait for the public image (pushed by docker.yml)
+        run: |
+          ref=$(jq -r '.packages[] | select(.registryType == "oci") | .identifier' server.json)
+          echo "waiting for $ref to be publicly pullable"
+          for _ in $(seq 1 40); do
+            if docker manifest inspect "$ref" >/dev/null 2>&1; then echo "found $ref"; exit 0; fi
+            sleep 30
+          done
+          echo "::error::$ref is not publicly available after 20 minutes (is the GHCR package public?)"
+          exit 1
+
+      - name: Install mcp-publisher
+        run: |
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz" \
+            | tar xz mcp-publisher
+          ./mcp-publisher --version || true
+
+      - name: Log in (GitHub OIDC) and publish
+        run: |
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish
+
+      - name: Show the registry entry
+        run: |
+          curl -fsS "https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.JoelDin/hostpilot" | jq .

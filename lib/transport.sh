@@ -72,12 +72,26 @@ _hp_exec() {
     fi
 }
 
+# Dry-run plan lines: short and human. The full ssh/scp command line (options, key path) is
+# only printed with HOSTPILOT_VERBOSE=1.
+# _hp_dry_where HOST [ROOT] -> "web01 (linux, ssh root@10.0.0.1:22, as root through sudo -n)"
+_hp_dry_where() {
+    local h=$1 root=${2:-0} addr=${HOST_ADDR[$1]} extra=''
+    [[ $addr == *:* ]] && addr="[$addr]"
+    [[ $root -eq 1 && ${HOST_OS[$h]} == linux && ${HOST_USER[$h]} != root ]] && extra+=', as root through sudo -n'
+    _hp_use_password "$h" && extra+=', password through sshpass'
+    printf '%s (%s, ssh %s@%s:%s%s)' "$h" "${HOST_OS[$h]}" "${HOST_USER[$h]}" "$addr" "${HOST_PORT[$h]}" "$extra"
+}
+# _hp_dry TEXT CMD... : print "[dry-run] TEXT", plus the full command when verbose.
 _hp_dry() {
-    local a out=''
+    local text=$1 a out=''
+    shift
+    printf '[dry-run] %s\n' "$text"
+    [[ ${HOSTPILOT_VERBOSE:-0} == 1 ]] || return 0
     for a in "$@"; do
         if [[ $a =~ ^[A-Za-z0-9_./:=@,+-]+$ ]]; then out+="$a "; else out+="$(hp_shquote "$a") "; fi
     done
-    printf '[dry-run] would run: %s\n' "${out% }"
+    printf '[dry-run]   full command: %s\n' "${out% }"
 }
 
 # ------------------------------------------------------------------ reachability
@@ -86,12 +100,21 @@ _hp_dry() {
 # On failure TCP_WHY is set to: timeout | unresolved | refused
 TCP_WHY=''
 tcp_check() {
-    local h=$1 e rc
+    local h=$1 e rc try
     TCP_WHY=''
-    e=$(timeout "${CFG[SSH_CONNECT_TIMEOUT]}" bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ \
-        "${HOST_ADDR[$h]}" "${HOST_PORT[$h]}" 2>&1 >/dev/null)
-    rc=$?
-    ((rc == 0)) && return 0
+    # Git Bash: a connect to a listening loopback port is occasionally refused when several
+    # probes run at once (seen on Windows CI runners), so a refusal is retried once there.
+    for try in 1 2; do
+        # shellcheck disable=SC2016  # $1/$2 are expanded by the child bash
+        e=$(hp_timeout "${CFG[SSH_CONNECT_TIMEOUT]}" "${BASH:-bash}" -c 'exec 3<>"/dev/tcp/$1/$2"' _ \
+            "${HOST_ADDR[$h]}" "${HOST_PORT[$h]}" 2>&1 >/dev/null)
+        rc=$?
+        ((rc == 0)) && return 0
+        ((rc == 124)) && break
+        [[ $e == *"not known"* || $e == *"resolv"* || $e == *"No address"* ]] && break
+        ((try == 1)) && hp_is_msys && { sleep 0.3; continue; }
+        break
+    done
     if ((rc == 124)); then
         TCP_WHY='timeout'
     elif [[ $e == *"not known"* || $e == *"resolv"* || $e == *"No address"* ]]; then
@@ -153,19 +176,33 @@ remote_script_path() {
     fi
 }
 
+# Escape TEXT for the inside of a PowerShell single-quoted string (no quotes added).
+# PowerShell also ends a '...' string at the typographic quotes U+2018-U+201B, so those are
+# doubled too, like the ASCII quote: otherwise a value such as "x’;Remove-Item ..." would
+# escape the string. _ps_sq TEXT
+_ps_sq() {
+    local s=$1
+    s=${s//\'/\'\'}
+    s=${s//‘/‘‘}
+    s=${s//’/’’}
+    s=${s//‚/‚‚}
+    s=${s//‛/‛‛}
+    printf '%s' "$s"
+}
+
 # Quote one argument for PowerShell: bare -Switch names stay bare, everything else '...'.
 _ps_quote() {
     local a=$1
     if [[ $a =~ ^-[A-Za-z][A-Za-z0-9]*$ ]]; then
         printf '%s' "$a"
     else
-        printf "'%s'" "${a//\'/\'\'}"
+        printf "'%s'" "$(_ps_sq "$a")"
     fi
 }
 
 # UTF-16LE base64 for powershell -EncodedCommand.
 ps_encode() {
-    printf '%s' "$1" | iconv -f UTF-8 -t UTF-16LE | base64 -w0
+    printf '%s' "$1" | iconv -f UTF-8 -t UTF-16LE | hp_base64
 }
 
 # The bootstrap: read the script from stdin as UTF-8, run it as a ScriptBlock with ARGS,
@@ -233,8 +270,7 @@ remote_exec_file() {
     fi
     _hp_ssh_cmd "$h" cmd "$remote"
     if [[ $DRY_RUN -eq 1 ]]; then
-        _hp_dry "${cmd[@]}"
-        printf '[dry-run]   with script on stdin: %s%s\n' "${file#"$HP_ROOT"/}" "$( (($#)) && printf ' (args: %s)' "$*")"
+        _hp_dry "would run on $(_hp_dry_where "$h" "$root") with script on stdin: ${file#"$HP_ROOT"/}$( (($#)) && printf ' (args: %s)' "$*")" "${cmd[@]}"
         return 0
     fi
     if [[ ${HOST_OS[$h]} == windows ]]; then
@@ -266,8 +302,7 @@ remote_command() {
     fi
     _hp_ssh_cmd "$h" cmd "$remote"
     if [[ $DRY_RUN -eq 1 ]]; then
-        _hp_dry "${cmd[@]}"
-        printf '[dry-run]   with command on stdin: %s\n' "$command"
+        _hp_dry "would run on $(_hp_dry_where "$h" "$root") with command on stdin: $command" "${cmd[@]}"
         return 0
     fi
     if [[ ${HOST_OS[$h]} == windows ]]; then
@@ -278,23 +313,25 @@ remote_command() {
 }
 
 # Run a raw remote command line (already quoted for the remote shell), stdin passes through.
-# remote_raw HOST REMOTE_CMDLINE
+# DESCRIPTION is what a dry run shows (default: the command line itself).
+# remote_raw HOST REMOTE_CMDLINE [DESCRIPTION]
 remote_raw() {
     local h=$1
     local -a cmd
     _hp_ssh_cmd "$h" cmd "$2"
     if [[ $DRY_RUN -eq 1 ]]; then
-        _hp_dry "${cmd[@]}"
+        _hp_dry "would run on $(_hp_dry_where "$h"): ${3:-$2}" "${cmd[@]}"
         return 0
     fi
     _hp_exec "$h" "${cmd[@]}"
 }
 
 # Run a PowerShell snippet on a Windows host (encoded, no stdin needed).
-# remote_ps HOST SNIPPET
+# remote_ps HOST SNIPPET [DESCRIPTION]   (DESCRIPTION: what a dry run shows)
 remote_ps() {
     local h=$1
-    remote_raw "$h" "$PS_EXE_ARGS -EncodedCommand $(ps_encode "\$ProgressPreference='SilentlyContinue';$2")" </dev/null
+    remote_raw "$h" "$PS_EXE_ARGS -EncodedCommand $(ps_encode "\$ProgressPreference='SilentlyContinue';$2")" \
+        "${3:-PowerShell: $2}" </dev/null
 }
 
 # _hp_scp HOST SRC DST  (one side already in host:path form)
@@ -305,7 +342,7 @@ _hp_scp() {
     _hp_use_password "$h" && cmd+=(sshpass -e)
     cmd+=(scp -q "${opts[@]}" -P "${HOST_PORT[$h]}" -- "$src" "$dst")
     if [[ $DRY_RUN -eq 1 ]]; then
-        _hp_dry "${cmd[@]}"
+        _hp_dry "would copy with scp ($(_hp_dry_where "$h")): $src -> $dst" "${cmd[@]}"
         return 0
     fi
     _hp_exec "$h" "${cmd[@]}" </dev/null

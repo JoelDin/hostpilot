@@ -1,16 +1,24 @@
 <#
   hostpilot remote agent - service management (Windows, PowerShell 5.1+)
 
-  Usage:   services.ps1 -Action list
-           services.ps1 -Action status|start|stop|restart -Name NAME
+  Usage:   services.ps1 -Action list [-Json]
+           services.ps1 -Action status -Name NAME [-Json]
+           services.ps1 -Action start|stop|restart -Name NAME
   NAME is the service name (e.g. "Spooler") or its display name ("Print Spooler").
   list shows running services and automatic services that are not running.
   start/stop/restart require an elevated (administrator) session.
+  -Json prints one JSON object on one line (same keys as services.sh --json):
+    list:   {"manager":"scm","running":N,"failed":N,
+             "services":[{"name":"Spooler","state":"running|failed","description":"Print Spooler"}]}
+            (running services, and automatic services that stopped with an error as "failed")
+    status: {"name":"Spooler","active":"active|inactive|<status>","enabled":"enabled|manual|disabled|unknown",
+             "description":"Print Spooler","status":"Running","start_mode":"Auto","manager":"scm"}
   Exit codes: 0 ok, 1 failure / unknown service.
 #>
 param(
     [string]$Action = 'list',
-    [string]$Name = ''
+    [string]$Name = '',
+    [switch]$Json
 )
 
 $ErrorActionPreference = 'Stop'
@@ -55,6 +63,14 @@ try {
             Where-Object { -not (Test-Path -Path ('HKLM:\SYSTEM\CurrentControlSet\Services\{0}\TriggerInfo' -f $_.Name)) } |
             Where-Object { $_.ExitCode -ne 0 } |
             Sort-Object -Property Name)
+        if ($Json) {
+            $list = New-Object System.Collections.Generic.List[object]
+            foreach ($s in $stoppedAuto) { $list.Add([ordered]@{ name = [string]$s.Name; state = 'failed'; description = [string]$s.DisplayName }) }
+            foreach ($s in $running) { $list.Add([ordered]@{ name = [string]$s.Name; state = 'running'; description = [string]$s.DisplayName }) }
+            $out = [ordered]@{ manager = 'scm'; running = $running.Count; failed = $stoppedAuto.Count; services = $list.ToArray() }
+            ConvertTo-Json -InputObject $out -Compress -Depth 5
+            exit 0
+        }
         Write-KV 'Manager' 'Windows Service Control Manager'
         Write-KV 'Running' $running.Count
         Write-KV 'Failed' $stoppedAuto.Count
@@ -97,6 +113,32 @@ try {
     }
 
     $wmi = Get-CimInstance -ClassName Win32_Service -Filter ("Name='{0}'" -f ($realName -replace "'", "\'"))
+    if ($Json) {
+        $status = [string]$svc.Status
+        $active = $status.ToLowerInvariant()
+        if ($status -eq 'Running') { $active = 'active' } elseif ($status -eq 'Stopped') { $active = 'inactive' }
+        $mode = ''
+        if ($wmi) { $mode = [string]$wmi.StartMode }
+        $enabled = 'unknown'
+        switch ($mode) {
+            'Auto'     { $enabled = 'enabled' }
+            'Manual'   { $enabled = 'manual' }
+            'Disabled' { $enabled = 'disabled' }
+            'Boot'     { $enabled = 'enabled' }
+            'System'   { $enabled = 'enabled' }
+        }
+        $out = [ordered]@{
+            name        = [string]$realName
+            active      = $active
+            enabled     = $enabled
+            description = [string]$svc.DisplayName
+            status      = $status
+            start_mode  = $mode
+            manager     = 'scm'
+        }
+        ConvertTo-Json -InputObject $out -Compress -Depth 5
+        exit 0
+    }
     Write-KV 'Service' $realName
     Write-KV 'Display name' $svc.DisplayName
     Write-KV 'Status' $svc.Status

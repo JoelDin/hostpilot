@@ -1,0 +1,21 @@
+{
+  "servers": {
+    "hostpilot": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/JoelDin/hostpilot@v1.2.0", "hostpilot-mcp"],
+      "env": {
+        "HOSTPILOT_MCP_TARGETS": "${input:hostpilot-targets}",
+        "HOSTPILOT_MCP_ALLOW_WRITE": "0"
+      }
+    }
+  },
+  "inputs": [
+    {
+      "id": "hostpilot-targets",
+      "type": "promptString",
+      "description": "hostpilot: hosts the assistant may see (all, tag:NAME, host1,host2)",
+      "default": "all"
+    }
+  ]
+}

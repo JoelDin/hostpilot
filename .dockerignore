@@ -1,0 +1,38 @@
+# Keep the build context small and free of secrets. The wheel needs: pyproject.toml,
+# mcp/src, hostpilot, lib/, remote/, config/*.example, docs/*.md, README.md, LICENSE.
+.git
+.github
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.ruff_cache
+**/.mypy_cache
+.venv
+**/.venv
+dist
+build
+*.egg-info
+**/node_modules
+
+# Local configuration, secrets and runtime data: never bake them into an image.
+config/hostpilot.conf
+config/hosts.conf
+config/secrets
+**/secrets
+data
+*.log
+*.part
+
+# Test lab (contains private keys) and tests in general
+tests
+mcp/tests
+
+# Images in docs are not needed in the wheel
+docs/img
+
+# Editors / OS
+.vscode
+.idea
+*.swp
+*~
+.DS_Store

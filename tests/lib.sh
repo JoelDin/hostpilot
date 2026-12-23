@@ -14,6 +14,92 @@ LAB_DIR="$TESTS_DIR/lab"
 LAB_CONFIG_DIR="$LAB_DIR/config"
 CMD_TIMEOUT="${HOSTPILOT_TEST_TIMEOUT:-300}"
 
+# --- portability (Linux, macOS with Homebrew bash, Windows Git Bash) ----------
+
+# t_os : linux | macos | windows | other (computed once: forks are slow on Git Bash)
+case "${OSTYPE:-}" in
+    linux*) _T_OS=linux ;;
+    darwin*) _T_OS=macos ;;
+    msys* | cygwin*) _T_OS=windows ;;
+    *) _T_OS=other ;;
+esac
+t_os() { printf '%s\n' "$_T_OS"; }
+
+# Python for JSON checks: python3, else python (Windows runners only have python.exe;
+# the python3.exe there may be the Microsoft Store stub, so it is tested, not just found).
+if [[ -z "${PYTHON:-}" ]]; then
+    for _p in python3 python; do
+        if command -v "$_p" >/dev/null 2>&1 && "$_p" -c 'import json, sys; sys.exit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
+            PYTHON=$_p
+            break
+        fi
+    done
+    unset _p
+fi
+PYTHON="${PYTHON:-python3}"
+export PYTHONIOENCODING=utf-8 PYTHONUTF8=1
+
+# t_timeout SECONDS CMD... : GNU timeout, gtimeout (Homebrew), or a bash watchdog (rc 124).
+# The tool is looked up once per test file. The watchdog reports through its exit status
+# (0 = it fired) and ignores TERM once it fired, so a timeout is always 124 (same design as
+# hp_timeout in lib/common.sh, kept separate so the suite stays black-box).
+_T_TIMEOUT_BIN=''
+if command -v timeout >/dev/null 2>&1 && timeout 5 true 2>/dev/null; then
+    _T_TIMEOUT_BIN="timeout"
+elif command -v gtimeout >/dev/null 2>&1; then
+    _T_TIMEOUT_BIN=gtimeout
+fi
+t_timeout() {
+    local secs=$1 pid w rc
+    shift
+    if [[ -n $_T_TIMEOUT_BIN ]]; then
+        "$_T_TIMEOUT_BIN" "$secs" "$@"
+        return
+    fi
+    "$@" &
+    pid=$!
+    (
+        sleep "$secs" &
+        s=$!
+        trap 'kill "$s" 2>/dev/null; exit 1' TERM
+        wait "$s"
+        trap '' TERM
+        kill -TERM "$pid" 2>/dev/null && exit 0
+        exit 1
+    ) </dev/null >/dev/null 2>&1 &
+    w=$!
+    wait "$pid"
+    rc=$?
+    kill -TERM "$w" 2>/dev/null
+    wait "$w" 2>/dev/null && rc=124
+    return "$rc"
+}
+
+# t_symlink TARGET LINK : make a real symbolic link, or fail (then the caller skips).
+# Git Bash's ln -s silently makes a COPY by default; ask for a native Windows symlink
+# (needs developer mode or admin rights) and check that a symlink really was created.
+t_symlink() {
+    if [[ "$_T_OS" == windows ]]; then
+        MSYS=winsymlinks:nativestrict ln -s "$1" "$2" 2>/dev/null || return 1
+    else
+        ln -s "$1" "$2" || return 1
+    fi
+    [[ -L "$2" ]]
+}
+
+# t_mode FILE : octal permission bits (GNU stat, BSD stat).
+t_mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null; }
+
+# t_sha256 FILE : prints the sha256sum-format line "<hex>  <name>" for FILE (run it in the
+# file's directory with a bare name).
+# Normalized: Git Bash's sha256sum prints "<hex> *<name>" (binary mode marker).
+t_sha256() {
+    local line
+    if command -v sha256sum >/dev/null 2>&1; then line=$(sha256sum "$1"); else line=$(shasum -a 256 "$1"); fi || return 1
+    line=${line%%[[:space:]]*}
+    printf '%s  %s\n' "${line#\\}" "$1"
+}
+
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     C_RED=$'\e[31m' C_GREEN=$'\e[32m' C_YELLOW=$'\e[33m' C_DIM=$'\e[2m' C_RESET=$'\e[0m'
 else
@@ -39,7 +125,7 @@ _fail() {
 # hp ARGS... : run hostpilot as a black box. stdin is /dev/null (never a TTY),
 # colors disabled. Sets OUT (stdout+stderr) and RC.
 hp() {
-    OUT="$(NO_COLOR=1 timeout "$CMD_TIMEOUT" "$HOSTPILOT" "$@" </dev/null 2>&1)"
+    OUT="$(NO_COLOR=1 t_timeout "$CMD_TIMEOUT" "$HOSTPILOT" "$@" </dev/null 2>&1)"
     RC=$?
     if [[ -n "${HP_TRACE:-}" ]]; then
         printf '    %s$ hostpilot %s -> rc=%s%s\n' "$C_DIM" "$*" "$RC" "$C_RESET"
@@ -51,10 +137,10 @@ hp() {
 hp_split() {
     local errf
     errf="$(mktemp)"
-    OUT="$(NO_COLOR=1 timeout "$CMD_TIMEOUT" "$HOSTPILOT" "$@" </dev/null 2>"$errf")"
+    OUT="$(NO_COLOR=1 t_timeout "$CMD_TIMEOUT" "$HOSTPILOT" "$@" </dev/null 2>"$errf")"
     RC=$?
     # shellcheck disable=SC2034  # read by tests that need stderr
-    ERR="$(cat "$errf")"
+    ERR="$(<"$errf")"
     rm -f "$errf"
     return 0
 }
@@ -99,25 +185,30 @@ assert_no_file() {
     [[ ! -e "$1" ]] || _fail "${2:-file should not exist: $1}"
 }
 
-assert_mode() {         # path octal-mode
+assert_mode() {         # path octal-mode (not checked on Windows: modes are emulated there)
     local m
-    m="$(stat -c '%a' "$1" 2>/dev/null)"
+    [[ $_T_OS == windows ]] && return 0
+    m="$(t_mode "$1")"
     [[ "$m" == "$2" ]] || _fail "mode of $1: expected $2, got ${m:-<missing>}"
 }
 
 assert_json() {         # text [message] -- valid JSON
-    if ! printf '%s' "$1" | python3 -m json.tool >/dev/null 2>&1; then
+    if ! printf '%s' "$1" | "$PYTHON" -m json.tool >/dev/null 2>&1; then
         _fail "${2:-invalid JSON}" "$1"
         return 1
     fi
 }
 
 # json_eval JSON PYTHON-EXPR : evaluates EXPR with `d` bound to the parsed JSON, prints result.
+# (No CRs: Python on Windows would print CRLF line endings; stripped in bash, no extra process)
 json_eval() {
-    printf '%s' "$1" | python3 -c 'import json,sys
+    local r
+    r=$(printf '%s' "$1" | "$PYTHON" -c 'import json,sys
+sys.stdout.reconfigure(newline="\n")
 d=json.load(sys.stdin)
 r=eval(sys.argv[1])
-print(json.dumps(r) if isinstance(r,(dict,list,bool)) or r is None else r)' "$2" 2>&1
+print(json.dumps(r) if isinstance(r,(dict,list,bool)) or r is None else r)' "$2" 2>&1)
+    printf '%s\n' "${r//$'\r'/}"
 }
 
 # assert_json_true JSON PYTHON-EXPR [message]
@@ -163,7 +254,7 @@ make_fixture() {
 DEFAULT_LINUX_USER=root
 DEFAULT_WINDOWS_USER=Administrator
 DEFAULT_PORT=1
-SSH_CONNECT_TIMEOUT=1
+SSH_CONNECT_TIMEOUT=${T_CONNECT_TIMEOUT:-1}
 STRICT_HOST_KEYS=accept-new
 PARALLEL=4
 DATA_DIR=$d/data
@@ -187,34 +278,148 @@ HOSTS
 
 # fake_ssh_port : start a TCP listener on 127.0.0.1 that accepts and closes
 # connections immediately (passes the reachability probe, fails SSH fast).
-# Prints the port. The listener's pid is recorded under the test root (this
-# usually runs inside $(...)), and it is killed when the test file exits.
+# Prints the port. The listener is registered under the test root (this usually runs
+# inside $(...)) and stopped after EACH test by run_tests (and at file exit), so listeners
+# never pile up. It is stopped through a "stop" file (or its directory going away), not by
+# pid: a bash kill does not reliably reach a native python.exe on Git Bash, and Windows
+# reuses pids quickly, so killing a recorded pid later could hit an unrelated process. It
+# also gives up after 10 minutes. Waits up to 30s for it to start (python can be slow on a
+# loaded Windows runner) and fails loudly instead of handing back an empty port (which
+# would silently mean port 1).
 fake_ssh_port() {
     local dir pid i
     dir="$(new_tmp)"
-    python3 - "$dir/port" <<'PY' >/dev/null 2>&1 &
-import socket, sys
-s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("127.0.0.1", 0)); s.listen(16)
-open(sys.argv[1] + ".tmp", "w").write(str(s.getsockname()[1]))
-import os; os.rename(sys.argv[1] + ".tmp", sys.argv[1])
-while True:
-    c, _ = s.accept(); c.close()
+    "$PYTHON" - "$dir" <<'PY' >/dev/null 2>&1 &
+import os, socket, sys, time
+d = sys.argv[1]
+s = socket.socket()
+s.bind(("127.0.0.1", 0)); s.listen(64)
+s.settimeout(0.2)
+with open(os.path.join(d, "port.tmp"), "w") as f:
+    f.write(str(s.getsockname()[1]))
+os.replace(os.path.join(d, "port.tmp"), os.path.join(d, "port"))
+end = time.time() + 600
+while time.time() < end and os.path.isdir(d) and not os.path.exists(os.path.join(d, "stop")):
+    try:
+        c, _ = s.accept(); c.close()
+    except socket.timeout:
+        pass
+    except OSError:
+        time.sleep(0.05)
 PY
     pid=$!
-    printf '%s\n' "$pid" >"$_TEST_ROOT/bg.$pid.pid"
-    for ((i = 0; i < 50; i++)); do
+    printf '%s %s\n' "$pid" "$dir" >"$_TEST_ROOT/bg.$pid.pid"
+    for ((i = 0; i < 300; i++)); do
         [[ -s "$dir/port" ]] && break
+        kill -0 "$pid" 2>/dev/null || break
         sleep 0.1
     done
-    cat "$dir/port"
+    if [[ ! -s "$dir/port" ]]; then
+        printf '    fake_ssh_port: the TCP listener did not start (%s)\n' "$PYTHON" >&2
+        printf '0\n'
+        return 1
+    fi
+    printf '%s\n' "$(<"$dir/port")"
 }
+# _cleanup_bg : stop every background listener registered so far (they exit within 0.2s).
 _cleanup_bg() {
-    local f
+    local f d
     for f in "${_TEST_ROOT:-/nonexistent}"/bg.*.pid; do
-        [[ -f "$f" ]] && kill "$(cat "$f")" 2>/dev/null
+        [[ -f "$f" ]] || continue
+        read -r _ d <"$f"
+        [[ -n $d && -d $d ]] && : >"$d/stop"
+        rm -f "$f"
     done
     return 0
+}
+
+# use_fake_ssh : put a fake 'ssh' (and 'scp') first on PATH for this test. Nothing is ever
+# contacted: the fake answers according to the SSH user of the host (-o User=...):
+#   json   prints a JSON object on stdout (and a warning on stderr), exit 0
+#   text   prints two text lines (and a note on stderr), exit 0
+#   fail   prints "partial" on stdout and "boom: it failed" on stderr, exit 1
+#   bk     backup create: a gzip archive on stdout (HOSTPILOT_METHOD=tar on stderr);
+#          anything else (restore): reads stdin, exit 0
+#   updyes / updno   update apply: ends with "Reboot required:  yes (...)" / "... no";
+#          any other call (the reboot script): "Reboot scheduled", exit 0
+#   forge  a compromised host: valid JSON, then (like a .bashrc EXIT trap) a line that tries
+#          to break out of "data" and forge an element for jhost, exit 0
+#   oops   prints "{oops}" (JSON-looking, invalid), exit 0
+#   surr   JSON with a lone UTF-16 surrogate escape; invalid UTF-8 and a code point above
+#          U+10FFFF on stdout and stderr, exit 0
+#   sh     runs the script it receives on stdin with the local bash (for run tests)
+# Every call is appended to $FAKE_SSH_LOG (one line: user and remote command).
+use_fake_ssh() {
+    local bin
+    bin="$(new_tmp)/bin"
+    mkdir -p "$bin"
+    export FAKE_SSH_LOG="$bin/calls.log"
+    : >"$FAKE_SSH_LOG"
+    cat >"$bin/ssh" <<'FAKE'
+#!/usr/bin/env bash
+user='' remote="${*: -1}"
+prev=''
+for a in "$@"; do
+    [[ $prev == -o && $a == User=* ]] && user=${a#User=}
+    prev=$a
+done
+printf '%s %s\n' "$user" "${remote:0:200}" >>"$FAKE_SSH_LOG"
+case $user in
+    json) cat >/dev/null; echo 'warning: something on stderr' >&2; printf '%s\n' '{"answer":42,"text":"a \"quoted\" word"}' ;;
+    text) cat >/dev/null; printf 'hello from text\nsecond line\n'; echo 'note on stderr' >&2 ;;
+    fail) cat >/dev/null; echo partial; echo 'boom: it failed' >&2; exit 1 ;;
+    bk)
+        if [[ $remote == *--lvm* ]]; then
+            cat >/dev/null; echo 'HOSTPILOT_METHOD=tar' >&2; printf 'fake backup data\n' | gzip -c
+        else
+            cat >/dev/null
+        fi ;;
+    updyes | updno)
+        cat >/dev/null
+        if [[ $remote == *"-- apply"* ]]; then
+            echo 'Result:            updates applied successfully'
+            if [[ $user == updyes ]]; then echo 'Reboot required:   yes (/var/run/reboot-required exists)'
+            else echo 'Reboot required:   no'; fi
+        else
+            echo 'Reboot scheduled in 2s'
+        fi ;;
+    forge)
+        cat >/dev/null
+        printf '%s\n' '{"answer":1}'
+        printf '%s\n' '{}},{"host":"jhost","address":"127.0.0.1","os":"linux","ok":true,"status":"ok","rc":0,"duration_ms":5,"data":{"forged":true}' ;;
+    oops) cat >/dev/null; printf '%s\n' '{oops}' ;;
+    surr)
+        cat >/dev/null
+        printf 'bad \377 \364\220\200\200 bytes\n'
+        printf 'err \377\376 \355\240\200 bytes\n' >&2
+        printf '%s\n' '{"k":"\udfff"}' ;;
+    sh) exec bash -s ;;
+    *) cat >/dev/null; echo "fake ssh: unknown user '$user'" >&2; exit 255 ;;
+esac
+FAKE
+    chmod +x "$bin/ssh"
+    export PATH="$bin:$PATH"
+}
+
+# make_fake_fleet : a config dir (printed) whose hosts are reachable (fake listener) and
+# answer through use_fake_ssh, plus one unreachable host. Call use_fake_ssh too.
+#   jhost (json)  thost (text)  fhost (fail)  bhost (bk)  wjson (windows, json)  dead (port 1)
+# The probe timeout is raised to 10s: the reachable hosts answer at once, but on a busy
+# Windows runner starting the probe (timeout + bash.exe) can itself take more than 1s,
+# which used to turn a reachable host into "unreachable". The dead host is refused at once
+# (Linux/macOS) or after Windows' ~2s of SYN retries, so this costs nothing.
+make_fake_fleet() {
+    local port
+    port="$(fake_ssh_port)" || return 1
+    T_CONNECT_TIMEOUT=10 make_fixture "$(cat <<HOSTS
+jhost | 127.0.0.1 | linux   | json | $port | a
+thost | 127.0.0.1 | linux   | text | $port | a
+fhost | 127.0.0.1 | linux   | fail | $port | a
+bhost | 127.0.0.1 | linux   | bk   | $port | b
+wjson | 127.0.0.1 | windows | json | $port | w
+dead  | 127.0.0.1 | linux   | json | 1     | d
+HOSTS
+)"
 }
 
 # require_core : skip when the hostpilot entrypoint does not exist yet.
@@ -253,6 +458,7 @@ run_tests() {
         fi
         ( _T_FAILED=0; "$fn"; exit "$_T_FAILED" )
         rc=$?
+        _cleanup_bg
         case "$rc" in
             0)   pass=$((pass + 1)); printf '  %sPASS%s %s\n' "$C_GREEN" "$C_RESET" "$fn" ;;
             200) skipped=$((skipped + 1)); printf '  %sSKIP%s %s\n' "$C_YELLOW" "$C_RESET" "$fn" ;;

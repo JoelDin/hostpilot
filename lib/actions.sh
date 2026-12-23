@@ -6,6 +6,7 @@
 #   0 all ok, 1 some failure (or aborted), 2 usage error / confirmation refused, 3 none reachable.
 
 ENGINE_REPORT_FN=''   # optional custom report function (called with COLOR 0|1)
+ENGINE_JSON_FN=''     # optional custom JSON printer (default: runner_json)
 
 # Per-action parameters (globals so background per-host jobs can read them).
 ACT_MONITOR=''
@@ -42,12 +43,16 @@ engine_run() {
     log_begin "$action" "$(hp_join , "$@")" "${HP_CMDLINE:-}"
     [[ $QUIET -eq 1 || $HP_JSON -eq 1 || $destructive -eq 1 || -n ${HP_PROGRESS_FD:-} ]] ||
         info "$desc: $(hp_plural $# host)..."
+    # JSON: stderr apart from stdout, so the remote JSON and the error line are clean
+    local split_saved=$RUN_SPLIT_STDERR
+    [[ $HP_JSON -eq 1 ]] && RUN_SPLIT_STDERR=1
     run_on_hosts "$fn" "$@"
+    RUN_SPLIT_STDERR=$split_saved
     runner_exit_code
     rc=$?
     local report=${ENGINE_REPORT_FN:-runner_report}
     if [[ $HP_JSON -eq 1 ]]; then
-        runner_json
+        "${ENGINE_JSON_FN:-runner_json}"
     elif [[ $QUIET -eq 1 ]]; then
         # --quiet (cron): only the hosts that failed or were unreachable, and the summary
         runner_report "$HP_COLOR" 1
@@ -64,7 +69,7 @@ engine_run() {
             printf '%sLog: %s%s\n' "$C_DIM" "$(hp_tilde "$HP_LOG_FILE")" "$C_RESET"
         fi
     fi
-    ENGINE_REPORT_FN=''
+    ENGINE_REPORT_FN='' ENGINE_JSON_FN='' RUN_JSON_EXPECT=0 RUN_JSON_REBOOT=0
     rm -rf -- "$RUN_DIR"
     return "$rc"
 }
@@ -95,10 +100,10 @@ _ph_status() {
         printf '[dry-run] would test TCP %s:%s\n' "${HOST_ADDR[$h]}" "${HOST_PORT[$h]}"
         return 0
     fi
-    t0=$(date +%s%N)
+    t0=$(hp_now_ms)
     if tcp_check "$h"; then
-        t1=$(date +%s%N)
-        ms=$(((t1 - t0) / 1000000))
+        t1=$(hp_now_ms)
+        ms=$((t1 - t0))
         if [[ $ACT_JSON -eq 1 ]]; then
             printf '{"reachable":true,"port":%d,"latency_ms":%d}\n' "${HOST_PORT[$h]}" "$ms"
         else
@@ -222,7 +227,7 @@ action_status() {
     shift
     ACT_JSON=$HP_JSON
     if [[ $deep -eq 1 ]]; then
-        RUN_SPLIT_STDERR=$HP_JSON
+        RUN_SPLIT_STDERR=$HP_JSON RUN_JSON_EXPECT=1
         [[ $HP_JSON -eq 1 ]] || ENGINE_REPORT_FN=_report_health
         # health always runs in JSON mode so the dashboard table can be built
         engine_run status-deep "Health check" 0 _ph_health "$@"
@@ -231,7 +236,7 @@ action_status() {
         return "$rc"
     fi
     # the quick check is one table: no live per-host lines
-    RUN_NO_PROBE=1 RUN_SPLIT_STDERR=$HP_JSON RUN_LIVE=0
+    RUN_NO_PROBE=1 RUN_SPLIT_STDERR=$HP_JSON RUN_LIVE=0 RUN_JSON_EXPECT=$HP_JSON
     [[ $HP_JSON -eq 1 ]] || ENGINE_REPORT_FN=_report_status
     engine_run status "Reachability check" 0 _ph_status "$@"
     local rc=$?
@@ -257,7 +262,7 @@ action_monitor() {
         cpu | memory | disk | sysinfo | health) ;;
         *) err "unknown monitor type '$type' (cpu, memory, disk, sysinfo, health)"; return 2 ;;
     esac
-    ACT_MONITOR=$type ACT_JSON=$HP_JSON RUN_SPLIT_STDERR=$HP_JSON
+    ACT_MONITOR=$type ACT_JSON=$HP_JSON RUN_SPLIT_STDERR=$HP_JSON RUN_JSON_EXPECT=$HP_JSON
     engine_run "monitor-$type" "Monitoring $type" 0 _ph_monitor "$@"
     rc=$?
     RUN_SPLIT_STDERR=0
@@ -271,10 +276,12 @@ _ph_logs() {
     if [[ ${HOST_OS[$h]} == windows ]]; then
         local a=(-Lines "$ACT_LOG_LINES")
         [[ $ACT_LOG_ERRORS -eq 1 ]] && a+=(-ErrorsOnly)
+        [[ $ACT_JSON -eq 1 ]] && a+=(-Json)
         remote_script "$h" logs 0 "${a[@]}"
     else
         local a=(-n "$ACT_LOG_LINES")
         [[ $ACT_LOG_ERRORS -eq 1 ]] && a+=(--errors)
+        [[ $ACT_JSON -eq 1 ]] && a+=(--json)
         remote_script "$h" logs 0 "${a[@]}"
     fi
 }
@@ -287,22 +294,26 @@ action_logs() {
         err "lines must be a number between 1 and 10000"
         return 2
     fi
-    ACT_LOG_LINES=$lines ACT_LOG_ERRORS=$errors
+    ACT_LOG_LINES=$lines ACT_LOG_ERRORS=$errors ACT_JSON=$HP_JSON RUN_JSON_EXPECT=$HP_JSON
     engine_run logs "Collecting logs (last $lines$( ((errors)) && printf ', errors only'))" 0 _ph_logs "$@"
 }
 
 # ------------------------------------------------------------------ services
 
 _ph_services() {
-    local h=$1 root=0
+    local h=$1 root=0 json=0
     [[ $ACT_SVC_ACTION == start || $ACT_SVC_ACTION == stop || $ACT_SVC_ACTION == restart ]] && root=1
+    # list and status have a JSON mode; start/stop/restart report as text
+    [[ $ACT_JSON -eq 1 && $root -eq 0 ]] && json=1
     if [[ ${HOST_OS[$h]} == windows ]]; then
         local a=(-Action "$ACT_SVC_ACTION")
         [[ -n $ACT_SVC_NAME ]] && a+=(-Name "$ACT_SVC_NAME")
+        ((json)) && a+=(-Json)
         remote_script "$h" services "$root" "${a[@]}"
     else
         local a=("$ACT_SVC_ACTION")
         [[ -n $ACT_SVC_NAME ]] && a+=("$ACT_SVC_NAME")
+        ((json)) && a+=(--json)
         remote_script "$h" services "$root" "${a[@]}"
     fi
 }
@@ -322,9 +333,10 @@ action_services() {
             fi ;;
         *) err "unknown services action '$sub' (list, status, start, stop, restart)"; return 2 ;;
     esac
-    ACT_SVC_ACTION=$sub ACT_SVC_NAME=$name
+    ACT_SVC_ACTION=$sub ACT_SVC_NAME=$name ACT_JSON=$HP_JSON
     local destructive=0
     [[ $sub == start || $sub == stop || $sub == restart ]] && destructive=1
+    ((destructive)) || RUN_JSON_EXPECT=$HP_JSON
     local desc="Service $sub"
     [[ -n $name ]] && desc+=" \"$name\""
     engine_run "services-$sub" "$desc" "$destructive" _ph_services "$@"
@@ -335,31 +347,69 @@ action_services() {
 _ph_update() {
     local h=$1 rc root=0
     [[ $ACT_UPDATE_MODE == apply ]] && root=1
+    local -a json=()
+    if [[ $ACT_UPDATE_MODE == check && $ACT_JSON -eq 1 ]]; then
+        if [[ ${HOST_OS[$h]} == windows ]]; then json=(-Json); else json=(--json); fi
+    fi
     if [[ ${HOST_OS[$h]} == windows ]]; then
-        remote_script "$h" update "$root" -Mode "$ACT_UPDATE_MODE"
+        remote_script "$h" update "$root" -Mode "$ACT_UPDATE_MODE" "${json[@]}"
     else
-        remote_script "$h" update "$root" "$ACT_UPDATE_MODE"
+        remote_script "$h" update "$root" "$ACT_UPDATE_MODE" "${json[@]}"
     fi
     rc=$?
-    if [[ $rc -eq 0 && $ACT_UPDATE_MODE == apply && $ACT_UPDATE_REBOOT -eq 1 ]]; then
-        printf '\n--reboot given: rebooting %s now.\n' "$h"
-        remote_script "$h" reboot 1
-        rc=$?
+    [[ $ACT_UPDATE_MODE == apply ]] || return "$rc"
+    # Did the update leave the host needing a reboot? update.sh / update.ps1 always end with
+    # a "Reboot required:   yes (...)" or "... no" line (read back from this job's output).
+    local req=unknown rebooted=false line
+    if [[ $DRY_RUN -ne 1 && -n ${RUN_DIR:-} && -f $RUN_DIR/$h.out ]]; then
+        while IFS= read -r line; do
+            line=${line%$'\r'}
+            [[ $line =~ ^Reboot\ required:[[:space:]]+(yes|no) ]] && req=${BASH_REMATCH[1]}
+        done <"$RUN_DIR/$h.out"
     fi
+    if ((rc == 0)); then
+        if [[ $ACT_UPDATE_REBOOT -eq 1 ]]; then
+            printf '\n--reboot given: rebooting %s now.\n' "$h"
+            remote_script "$h" reboot 1
+            rc=$?
+            ((rc == 0)) && [[ $DRY_RUN -ne 1 ]] && rebooted=true
+        elif [[ $ACT_UPDATE_REBOOT -eq 2 ]]; then
+            if [[ $DRY_RUN -eq 1 ]]; then
+                printf '[dry-run] then, only if the update reports "Reboot required: yes", reboot %s:\n' "$h"
+                remote_script "$h" reboot 1
+            elif [[ $req == yes ]]; then
+                printf '\n--reboot-if-required: a reboot is required, rebooting %s now.\n' "$h"
+                remote_script "$h" reboot 1
+                rc=$?
+                ((rc == 0)) && rebooted=true
+            elif [[ $req == no ]]; then
+                printf '\n--reboot-if-required: no reboot required, %s keeps running.\n' "$h"
+            else
+                printf '\nwarning: could not tell whether %s needs a reboot; it was NOT rebooted.\n' "$h"
+            fi
+        fi
+    fi
+    # for the JSON element (runner_json_host): "<yes|no|unknown> <true|false>"
+    [[ -n ${RUN_DIR:-} ]] && printf '%s %s\n' "$req" "$rebooted" >"$RUN_DIR/$h.reboot"
     return "$rc"
 }
 
-# action_update check|apply REBOOT(0|1) HOST...
+# action_update check|apply REBOOT HOST...
+#   REBOOT (apply only): 0 never reboot, 1 always reboot after a successful update (--reboot),
+#   2 reboot only the hosts whose update reports that a reboot is required (--reboot-if-required)
 action_update() {
     local mode=$1 reboot=$2
     shift 2
     case $mode in
         check)
-            ACT_UPDATE_MODE=check ACT_UPDATE_REBOOT=0
+            ACT_UPDATE_MODE=check ACT_UPDATE_REBOOT=0 ACT_JSON=$HP_JSON RUN_JSON_EXPECT=$HP_JSON
             engine_run update-check "Checking for updates" 0 _ph_update "$@" ;;
         apply)
-            ACT_UPDATE_MODE=apply ACT_UPDATE_REBOOT=$reboot
-            engine_run update-apply "Installing all pending updates$( ((reboot)) && printf ' and REBOOTING')" 1 _ph_update "$@" ;;
+            ACT_UPDATE_MODE=apply ACT_UPDATE_REBOOT=$reboot RUN_JSON_REBOOT=1
+            local what=''
+            ((reboot == 1)) && what=' and REBOOTING'
+            ((reboot == 2)) && what=' and REBOOTING the hosts that require it'
+            engine_run update-apply "Installing all pending updates$what" 1 _ph_update "$@" ;;
         *) err "update mode must be 'check' or 'apply'"; return 2 ;;
     esac
 }
@@ -430,6 +480,6 @@ action_run_argv() {
     for a in "${argv[@]:1}"; do win+=" $(_ps_quote "$a")"; done
     ACT_SUDO=$sudo
     ACT_CMD=$(hp_shquote_args "${argv[@]}")
-    ACT_CMD_WIN="& '${argv[0]//\'/\'\'}'$win"
+    ACT_CMD_WIN="& '$(_ps_sq "${argv[0]}")'$win"
     engine_run run "$(_run_desc "$sudo" "$@")" 1 _ph_run "$@"
 }

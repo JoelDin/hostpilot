@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "hostpilot": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/JoelDin/hostpilot@v1.2.0", "hostpilot-mcp"],
+      "env": {
+        "HOSTPILOT_MCP_TARGETS": "all",
+        "HOSTPILOT_MCP_ALLOW_WRITE": "0"
+      }
+    }
+  }
+}

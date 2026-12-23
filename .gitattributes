@@ -1,0 +1,7 @@
+# Shell scripts must keep LF line endings on every platform: with CRLF (git's default
+# autocrlf on Windows) bash fails with "$'\r': command not found" in Git Bash.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.gif binary
+*.ico binary

@@ -11,7 +11,7 @@
 #      HP_TRACE=1           print every hostpilot invocation and its exit code
 set -uo pipefail
 
-TESTS_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+TESTS_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 mode="${1:-all}"
 declare -a files=()
 

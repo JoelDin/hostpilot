@@ -1,0 +1,142 @@
+name: Docker image
+
+# Builds the MCP server image on every PR / push and smoke-tests it over stdio.
+# On a v* tag it also builds linux/amd64 + linux/arm64 and pushes
+# ghcr.io/joeldin/hostpilot-mcp:{X.Y.Z, X.Y, latest}.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/joeldin/hostpilot-mcp
+  INSPECTOR: "@modelcontextprotocol/inspector@2.20.0"
+
+jobs:
+  build-test:
+    name: Build and smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build (linux/amd64, load into the local daemon)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          push: false
+          tags: hostpilot-mcp:ci
+          build-args: |
+            REVISION=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: "Smoke: --version"
+        run: |
+          out=$(docker run -i --rm hostpilot-mcp:ci --version </dev/null)
+          echo "$out"
+          expected=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
+          grep -qF "$expected" <<<"$out" || { echo "::error::expected version $expected"; exit 1; }
+
+      - name: "Smoke: bundled CLI runs in the image"
+        run: docker run --rm --entrypoint hostpilot hostpilot-mcp:ci version
+
+      - name: "Smoke: image labels"
+        run: |
+          name=$(docker inspect -f '{{ index .Config.Labels "io.modelcontextprotocol.server.name" }}' hostpilot-mcp:ci)
+          test "$name" = "$(jq -r .name server.json)" || { echo "::error::label '$name' != server.json name"; exit 1; }
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: "Smoke: MCP Inspector tools/list over stdio (read-only policy)"
+        run: |
+          # An empty config dir is enough to list tools: nothing connects to a host.
+          mkdir -p "$RUNNER_TEMP/hp-config"
+          cat >"$RUNNER_TEMP/inspector.json" <<EOF
+          {"mcpServers":{"hostpilot":{"command":"docker","args":[
+            "run","-i","--rm","-v","$RUNNER_TEMP/hp-config:/home/hostpilot/.config/hostpilot:ro",
+            "hostpilot-mcp:ci"]}}}
+          EOF
+          npx -y "$INSPECTOR" --cli --config "$RUNNER_TEMP/inspector.json" --server hostpilot \
+            --method tools/list | tee tools.json
+          jq -e '.tools | map(.name) | index("list_hosts")' tools.json >/dev/null
+          # read-only by default: no write tool may be registered
+          if jq -e '.tools | map(.name) | index("reboot_hosts")' tools.json >/dev/null; then
+            echo "::error::write tools registered without --allow-write"; exit 1
+          fi
+
+      - name: "Smoke: tools/list with --allow-write"
+        run: |
+          cat >"$RUNNER_TEMP/inspector-write.json" <<EOF
+          {"mcpServers":{"hostpilot":{"command":"docker","args":[
+            "run","-i","--rm","-v","$RUNNER_TEMP/hp-config:/home/hostpilot/.config/hostpilot:ro",
+            "hostpilot-mcp:ci","--allow-write"]}}}
+          EOF
+          npx -y "$INSPECTOR" --cli --config "$RUNNER_TEMP/inspector-write.json" --server hostpilot \
+            --method tools/list | tee tools-write.json
+          jq -e '.tools | map(.name) | index("reboot_hosts")' tools-write.json >/dev/null
+
+  publish:
+    name: Push multi-arch image to GHCR
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag matches the package version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "::error::tag $GITHUB_REF_NAME != pyproject version $version"; exit 1; }
+
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+          labels: |
+            io.modelcontextprotocol.server.name=io.github.JoelDin/hostpilot
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            REVISION=${{ github.sha }}
+          provenance: true
+          sbom: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
