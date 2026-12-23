@@ -35,7 +35,8 @@ uses [Semantic Versioning](https://semver.org/).
   `PATH`, or says how to install one. No GNU-only tool is needed any more: `timeout` falls back
   to `gtimeout` or a built-in watchdog, `sha256sum` to `shasum -a 256` or `openssl`, and
   `readlink -f`, `stat -c`, `base64 -w0`, `date +%N` and `find -printf` were replaced.
-  The Linux code paths are unchanged.
+  Backup `.sha256` sidecars are byte-identical on every OS (`<hex>  <name>`, never Git
+  Bash's `<hex> *<name>`). The Linux code paths are unchanged.
 - CI runs the unit tests on Ubuntu, macOS and Windows (Git Bash); new unit tests for the
   JSON contract, progress lines, the audit actor, the portability layer and the remote JSON
   modes (Windows scripts with mocked cmdlets), and lab tests for the JSON of real hosts.
