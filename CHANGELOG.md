@@ -6,7 +6,68 @@ uses [Semantic Versioning](https://semver.org/).
 
 ## [1.2.0] - unreleased
 
-### Added
+The headline of this release is **`hostpilot-mcp`**, a [Model Context Protocol](https://modelcontextprotocol.io)
+server that lets AI assistants inspect your fleet through hostpilot and, only when you allow
+it, operate it. Full guide: [docs/mcp.md](docs/mcp.md).
+
+### Added - MCP server
+- **`hostpilot-mcp`**: a Python package (in `mcp/`) that bundles the bash CLI, so one install
+  gives both commands: `uvx --from git+https://github.com/JoelDin/hostpilot@v1.2.0 hostpilot-mcp`,
+  or `uv tool install git+https://github.com/JoelDin/hostpilot@v1.2.0` for `hostpilot-mcp` and
+  a `hostpilot` launcher on `PATH`. Runs on Linux, macOS (Homebrew bash) and Windows (Git Bash
+  or WSL); the CLI's arguments reach Git Bash/WSL through the environment, unchanged.
+- **11 read-only tools**: `list_hosts`, `check_status`, `get_health`, `get_metrics`,
+  `get_logs`, `list_services`, `get_service_status`, `check_updates`, `list_backups`,
+  `verify_backups`, `get_history`. Plus resources (`hostpilot://inventory`, `hosts/{name}`,
+  `history`, `backups`, `policy`) and prompts (`fleet_health_report`, `diagnose_host`,
+  `plan_patching`).
+- **9 write tools, off by default** (`--allow-write`; `run_command` also needs
+  `--allow-run-command`): `manage_service`, `apply_updates` (`reboot_if_required`),
+  `reboot_hosts`, `shutdown_hosts`, `create_backup`, `restore_backup`, `delete_backups`,
+  `prune_backups`, `run_command`. Every tool carries MCP annotations (read-only, destructive,
+  idempotent, open-world).
+- **Safety model**, enforced by the server whatever the client does:
+  - host allowlists for seeing (`--targets`) and for changing (`--write-targets`);
+  - plan, then a single-use confirmation token, then apply: the first call is always a dry
+    run. The token is an HMAC bound to the tool, the exact arguments, each host's inventory
+    entry (address, port, user, OS) and the concrete backup ids (`HOST:latest` is resolved
+    when the plan is made). It expires after 5 minutes;
+  - a confirmation dialog (MCP elicitation) on clients that support it, with
+    `--no-confirm-dialog` for headless clients;
+  - remote output is untrusted. It is stripped of escapes, control and invisible Unicode
+    characters, size-capped, labelled with a `notice` field, and kept in its own fields. A
+    host cannot forge other hosts' results or crash the server;
+  - restores go to a staging directory unless `--allow-restore-in-place`. The destination is
+    normalized and checked (root aliases, pseudo filesystems, Windows system folders, ADS,
+    8.3 and device names);
+  - unknown tool arguments are rejected;
+  - rate limits (600 CLI runs and 30 write calls per minute);
+  - timeouts that kill the whole local process tree;
+  - every action lands in the audit log with `actor=mcp` and the client name.
+- **Transports:** stdio (default) and Streamable HTTP (`--transport http`). HTTP binds to
+  127.0.0.1 with DNS-rebinding protection; it uses a bearer token (required off loopback),
+  CORS for local browser clients and `--allowed-hosts`. The token never reaches the CLI.
+- **`hostpilot-mcp doctor`** checks Python, bash, the CLI, the config, the inventory and ssh.
+  It prints the effective policy and a ready-to-paste client config, pinned to the version
+  with absolute paths, or in `docker run` form when it runs inside the image.
+- **Docker image** `ghcr.io/joeldin/hostpilot-mcp` (multi-arch, non-root, tini). It contains
+  the server and the CLI with bash, OpenSSH and sshpass, so nothing else is needed on the
+  machine.
+- **MCP Registry:** `server.json` (`io.github.joeldin/hostpilot`, OCI package) is published on
+  release.
+- **Client configs** for Claude Desktop, Claude Code, Codex, Cursor, VS Code, Gemini CLI,
+  Windsurf/Devin, Zed, Cline, Continue, LM Studio and Docker, in
+  [`mcp/examples/`](mcp/examples/).
+- **CI:**
+  - `mcp.yml`: ruff and pyright; unit tests on Ubuntu, macOS and Windows with Python 3.11 and
+    3.13; integration tests against the docker lab; an MCP Inspector smoke test; wheel and
+    `uvx` install checks.
+  - `docker.yml`: build, smoke test and push to GHCR.
+  - `release.yml`: GitHub Release with wheel, sdist and checksums, then publish to the MCP
+    Registry.
+- `SECURITY.md`: how to report a vulnerability, and the threat model.
+
+### Added - CLI
 - `--json` on every command that acts on hosts: `logs`, `services` (all actions), `update`
   (check and apply), `reboot`, `shutdown`, `run` and `backup create`, besides `status` and
   `monitor`. Every host element now has `status` (`ok`, `failed`, `unreachable`,
@@ -29,7 +90,7 @@ uses [Semantic Versioning](https://semver.org/).
 - `history --json` (time, user, actor, client, action, targets, counts, rc, run log).
 - Audit actor: `HOSTPILOT_ACTOR` and `HOSTPILOT_ACTOR_CLIENT` are recorded in the audit log
   (`actor=` and `client=`, before `log=`) and in the run log; `history` shows an ACTOR
-  column when present. The MCP server sets `actor=mcp`.
+  column when present. The MCP server sets `actor=mcp` and the client's name.
 - macOS and Windows (Git Bash) as the admin machine: with bash 3.2 (macOS `/bin/bash`)
   hostpilot re-executes itself with a bash >= 4.4 from Homebrew, MacPorts, `HOSTPILOT_BASH` or
   `PATH`, or says how to install one. No GNU-only tool is needed any more: `timeout` falls back
@@ -41,12 +102,30 @@ uses [Semantic Versioning](https://semver.org/).
   JSON contract, progress lines, the audit actor, the portability layer and the remote JSON
   modes (Windows scripts with mocked cmdlets), and lab tests for the JSON of real hosts.
 
+### Security
+- `--json` only puts a complete, valid JSON object from a host into `data`. Anything else gives
+  `data: null` and the text in `output`; when JSON is expected, the host is `failed` with
+  "remote script returned invalid JSON". A host can no longer forge other hosts' elements or
+  break the array. Code points above U+10FFFF and lone surrogate escapes are dropped or
+  rejected.
+- PowerShell string quoting also escapes the typographic quotes ‘ ’ ‚ ‛.
+- The Windows restore creates the destination with `-LiteralPath`.
+
 ### Changed
+- `--dry-run` plans are one readable line per host step: host, OS, ssh
+  `user@address:port`, and what would run. `HOSTPILOT_VERBOSE=1` adds the full ssh/scp
+  command.
+- Audit records of `backup verify` and `backup delete` list the hosts and the backup ids
+  (`ids=`), and `history --json` has an `ids` array.
 - `HOSTPILOT_PROGRESS=1` now also prints progress for a single host and for the quick
   `status` table; every progress line ends with the duration, also for unreachable hosts.
 - For an unreachable host the JSON `error` is the explanation (`Unreachable: TCP port ...`)
   instead of the word `unreachable` (`status` says `unreachable`).
 - `.gitattributes` keeps LF line endings so the scripts work from a Windows checkout.
+
+### Fixed
+- On Git Bash, a refused reachability probe is retried once. Parallel probes sometimes got
+  spurious loopback refusals.
 
 ## [1.1.1] - 2026-12-21
 

@@ -162,7 +162,15 @@ Or commit a project-level `.mcp.json` (Claude Code expands `${VAR}` and `${VAR:-
 ```
 
 Check with `/mcp`. Prompts show up as `/mcp__hostpilot__fleet_health_report`, and resources can be added with `@`.
-Claude Code supports elicitation, so write actions also show a confirmation dialog.
+Claude Code supports elicitation, so write actions also show a confirmation dialog in interactive sessions.
+
+> [!NOTE]
+> **Headless use (`claude -p`, the Agent SDK, CI agents).** In print mode Claude Code cancels every elicitation
+> dialog automatically, so writes end with *"the confirmation dialog was dismissed or could not be shown"* and nothing
+> runs. That is not a decision by the user. To use write tools headless, start the server with
+> `--no-confirm-dialog` (`HOSTPILOT_MCP_CONFIRM_DIALOG=0`). The plan, then confirmation token step stays, so the
+> model still has to plan first and repeat the exact arguments, and Claude Code's own permission rules
+> (`--allowedTools`) decide which tools may run. Keep `--write-targets` narrow in that setup.
 File: [`mcp/examples/claude-code.mcp.json`](../mcp/examples/claude-code.mcp.json)
 </details>
 
@@ -593,6 +601,7 @@ Every flag has an environment variable, so you can set everything from a client'
 | `--write-targets EXPR` | `HOSTPILOT_MCP_WRITE_TARGETS` | same as `--targets` | hosts the write tools may touch |
 | `--allow-run-command` / `--no-allow-run-command` | `HOSTPILOT_MCP_ALLOW_RUN=1` | off | also register `run_command` (needs `--allow-write`) |
 | `--allow-restore-in-place` / `--no-allow-restore-in-place` | `HOSTPILOT_MCP_ALLOW_RESTORE_IN_PLACE=1` | off | allow restores onto `/` or `C:\`. Otherwise only to a staging dir |
+| `--confirm-dialog` / `--no-confirm-dialog` | `HOSTPILOT_MCP_CONFIRM_DIALOG=0` | on | ask the user in an elicitation dialog before a write runs. Turn off for headless clients that cancel every dialog; the plan, then token step stays |
 | `--transport stdio\|http` | `HOSTPILOT_MCP_TRANSPORT` | `stdio` | see [HTTP transport](#http-transport) |
 | `--host` / `--port` | `HOSTPILOT_MCP_HOST` / `HOSTPILOT_MCP_PORT` | `127.0.0.1` / `8765` | HTTP only |
 | `--auth-token` | `HOSTPILOT_MCP_TOKEN` | none | HTTP bearer token. **Required** off loopback (prefer the env var). Never passed on to the CLI or ssh |
@@ -640,14 +649,14 @@ An assistant with SSH access to your fleet is powerful, so hostpilot-mcp layers 
 | **Read-only by default** | Without `--allow-write`, the write tools **aren't registered at all**, so the model can't even see them. `run_command` also needs `--allow-run-command`. |
 | **Target allowlists** | `--targets` limits what the server can see. `--write-targets` limits what it can change. The server reads the inventory (`hostpilot hosts list --json`) and resolves every request's target expression itself, with the same rules as the CLI, then passes the CLI the explicit host names. If any host falls outside the allowlist, the call is refused and the error names the offending hosts. |
 | **Plan → apply** | The first call to any write tool runs a **dry run** and returns the plan (exactly what would run on each host) plus a `confirmation_token`. Nothing has executed at that point. |
-| **Confirmation token** | The token is an HMAC over the tool name, the exact arguments, the hosts (and, for backup tools, the concrete backup ids) resolved for the plan, and an expiry (5 minutes), keyed per server process. It works once. If you change an argument, wait too long, reuse it, or the hosts/backups behind the plan change (e.g. a new backup makes `HOST:latest` mean another archive), the call is refused. |
-| **Human confirmation** | When the client supports MCP **elicitation** (e.g. Claude Code, VS Code, Cursor), the server also asks *you* in a dialog before executing: tick *"Yes, run exactly this plan"* and accept. If you decline, cancel or leave the box unticked, nothing runs. Write tools are annotated `destructiveHint`, so most clients ask for approval of each call anyway. |
-| **Untrusted output** | Logs and command output come from the servers and may contain text written by attackers. Output is stripped of ANSI escapes, control characters and invisible Unicode (zero-width and bidi characters, the Unicode TAG block used for "ASCII smuggling", line/paragraph separators, soft hyphens, variation selectors and every other format character), truncated (`truncated: true` + dropped char count) and kept in clearly named fields (`output`, `data`, `error`). Every result starts with a `notice` field saying those fields are untrusted data, and the text result carries the same warning in a separate block, so the model sees it whichever form the client passes on. |
-| **No shell injection** | The CLI is started with an argv list, never through a shell. Host names, service names and backup ids are validated. |
+| **Confirmation token** | The token is an HMAC over the tool name, the exact arguments, the hosts resolved for the plan with their inventory entry (address, port, user, OS) and, for backup tools, the concrete backup ids, plus an expiry (5 minutes), keyed per server process. It works once. If you change an argument, wait too long or reuse it, the call is refused. It is also refused if the hosts or backups behind the plan change: a host added, removed or re-pointed in `hosts.conf`, or a new backup that makes `HOST:latest` mean another archive. Unknown arguments are rejected too, so a stale argument name fails loudly. |
+| **Human confirmation** | When the client supports MCP **elicitation** (e.g. Claude Code, VS Code, Cursor), the server also asks *you* in a dialog before executing: tick *"Yes, run exactly this plan"* and accept. If you decline or leave the box unticked, nothing runs and the model is told you declined. If the dialog is dismissed or the client cancels it on its own (headless/print mode), nothing runs either, and the model is told that no one was asked. `--no-confirm-dialog` turns the dialog off for headless clients: the plan, then token step stays. The dialog text is one line built from validated values: no argument can add lines to it. Write tools are annotated `destructiveHint`, so most clients ask for approval of each call anyway. |
+| **Untrusted output** | Logs and command output come from the servers and may contain text written by attackers. Output is stripped of ANSI escapes, control characters and invisible Unicode (zero-width and bidi characters, the Unicode TAG block used for "ASCII smuggling", line/paragraph separators, soft hyphens, variation selectors and every other format character), truncated (`truncated: true` + dropped char count) and kept in its own fields (`output`, `data`, `error`). Every result starts with a `notice` field saying those fields are untrusted data, and the text result carries the same warning in a separate block, so the model sees it whichever form the client passes on. A host cannot step outside its own entry: results that name a host that was not requested, or name one twice, are refused as forged (the CLI also only accepts one complete JSON object per host). Text that could not be encoded, such as lone surrogates, is removed, so no host output can crash the server. |
+| **No shell injection** | On Linux and macOS the CLI is started with an argv list, never through a shell. On Windows, the command line passed to Git Bash/WSL is a fixed bootstrap (`bash -c 'IFS=; set -f; eval $HOSTPILOT_BOOT'`), and the real arguments travel shell-quoted (`shlex.quote`) in the `HOSTPILOT_BOOT` environment variable. The Windows command line would otherwise be re-parsed and altered. No user or model input is ever parsed by a shell unquoted. Host names, service names, backup ids and backup paths are validated, and `run_command`'s command is always one argument after `--`. |
 | **Audit trail** | Every call is logged by hostpilot with `actor=mcp` (and the client name when known). Review it with `hostpilot history` or the `get_history` tool. |
-| **Rate limits** | At most 600 CLI runs and 30 write-tool calls (plans and applies) per minute per server process. Over the limit the call fails with *"rate limit: ... try again in Ns"*. |
+| **Rate limits** | At most 600 CLI runs and 30 write-tool calls (plans and applies) per minute, **per server process**. Over HTTP, all clients of one server share them. Over the limit the call fails with *"rate limit: ... try again in Ns"*. The limit is checked before the confirmation dialog, so you are never asked to approve a call that would then be refused. |
 | **Timeouts and cancellation** | Every call has a timeout. On timeout or cancellation the **local** process tree (bash, ssh) is killed. A command that already started on a host may keep running there (an update, a long `run_command`): the error says so, and for write tools it tells the model to check `get_history` / `check_status` / `check_updates` before retrying, because the token was already used. |
-| **Restores** | Without `--allow-restore-in-place`, `restore_backup` only extracts into a staging directory. The destination is normalized first (`//`, trailing slashes) and refused when it is relative, contains `.` or `..`, is any spelling of the root (`/`, `C:\`, `C:/`, `\\?\C:\`...), is a UNC or device path, is top-level on Linux (`/tmp`: use `/tmp/restore`), is under `/proc`, `/sys`, `/dev` or `/run`, or is inside `C:\Windows`, `Program Files` or `ProgramData`. |
+| **Restores** | Without `--allow-restore-in-place`, `restore_backup` only extracts into a staging directory. The destination is normalized first (`//`, trailing slashes) and refused when it is relative, contains `.` or `..`, is any spelling of the root (`/`, `C:\`, `C:/`, `\\?\C:\`...), is a UNC or device path, is top-level on Linux (`/tmp`: use `/tmp/restore`), or is under `/proc`, `/sys`, `/dev`, `/run` or their symlinks `/var/run`, `/var/lock`. On Windows it is also refused when it is inside `C:\Windows`, `Program Files` or `ProgramData`, or contains `:` after the drive (alternate data streams), `< > " \| ? *`, an 8.3 short name (`PROGRA~1`) or a reserved device name (`CON`, `NUL`, `COM1`, `LPT1`..., with or without extension). The checks are lexical: they don't follow symlinks that exist on the host. |
 
 ```mermaid
 sequenceDiagram
@@ -679,6 +688,9 @@ sequenceDiagram
 > Tool results go to whatever model your assistant uses, and that may be a cloud service. Use `--targets` to keep
 > hosts whose logs you can't share out of reach.
 
+Found a security problem? Please report it privately: see [SECURITY.md](../SECURITY.md), which also
+summarizes the threat model.
+
 ---
 
 ## Tool reference
@@ -702,14 +714,14 @@ Annotations below are the ones the server actually sends (a test compares them w
 | `check_updates` | `targets="all"` | pending updates, security updates, reboot required, package list | read | read-only, open-world |
 | `list_backups` | `targets="all"` | backups in the local store, per host | read | read-only |
 | `verify_backups` | `backup_ids=[]` (empty = all) | SHA-256 and gzip check of backups | read | read-only |
-| `get_history` | `limit=20` | last N audit records (who, actor, what, which hosts, result) | read | read-only |
+| `get_history` | `limit=20` | last N audit records (who, actor, what, which hosts and backup ids, result) | read | read-only |
 | `manage_service` | `name`, `action` (`start`/`stop`/`restart`), `targets` | start, stop or restart a service | write | destructive, open-world |
 | `apply_updates` | `targets`, `reboot_if_required=false` | install pending updates. With `reboot_if_required=true`, reboots only the hosts that need it afterwards. Each host reports `reboot_required` and `rebooted` | write | destructive, open-world |
 | `reboot_hosts` | `targets` | reboot hosts cleanly | write | destructive, open-world |
 | `shutdown_hosts` | `targets` | power hosts off | write | destructive, open-world |
-| `create_backup` | `targets`, `paths=""` (empty = configured paths) | back up into the local store (LVM snapshot when possible). Destructive because `BACKUP_RETENTION` may delete the oldest backups afterwards | write | destructive, open-world |
-| `restore_backup` | `backup_id` (id or `HOST:latest`), `target_host=""`, `destination=""` | restore to a staging `destination` (in place only with `--allow-restore-in-place`). `target_host` may be **another** writable host of the same OS: see below | write | destructive, open-world |
-| `delete_backups` | `backup_ids` (ids or `HOST:latest`) | delete local backups | write | destructive, idempotent |
+| `create_backup` | `targets`, `paths=""` (empty = configured paths; absolute, space separated, or `;` for Windows) | back up into the local store (LVM snapshot when possible). Destructive because `BACKUP_RETENTION` may delete the oldest backups afterwards: the plan names the backups that would be deleted | write | destructive, open-world |
+| `restore_backup` | `backup_id` (exact id or `HOST:latest`; a bare host name is refused), `target_host=""`, `destination=""` | restore to a staging `destination` (in place only with `--allow-restore-in-place`). `target_host` may be **another** writable host of the same OS: see below | write | destructive, open-world |
+| `delete_backups` | `backup_ids` (exact ids or `HOST:latest`) | delete local backups | write | destructive, idempotent |
 | `prune_backups` | `targets`, `keep` | keep the newest `keep` backups per host, delete the rest | write | destructive, idempotent |
 | `run_command` | `command`, `targets`, `sudo=false` | run a command (bash on Linux, PowerShell on Windows). Needs `--allow-run-command` | write | destructive, open-world |
 
@@ -742,7 +754,7 @@ These are extras: many clients ignore them, and no tool depends on them.
 | `hostpilot://hosts/{name}` | one host (template) |
 | `hostpilot://history` | recent audit records |
 | `hostpilot://backups` | backup list |
-| `hostpilot://policy` | the effective safety policy: visible targets, write targets, enabled tool groups, timeouts, rate limits |
+| `hostpilot://policy` | the effective safety policy: visible targets, write targets, enabled tool groups, whether the confirmation dialog is on, timeouts, rate limits |
 
 | Prompt | What it does |
 |---|---|
@@ -910,8 +922,25 @@ the hosts. Widen the allowlist in the server config, or ask for fewer hosts.
 <summary><b>"confirmation token expired / already used / arguments changed"</b></summary>
 
 Tokens are valid for 5 minutes, work once, and are bound to the exact arguments and to the hosts and backups the plan
-resolved. *"the selected hosts or backups changed since the plan"* means the inventory changed or `HOST:latest` now
-names a newer backup. Call the tool again without a token to get a fresh plan.
+resolved. *"the selected hosts or backups changed since the plan"* means the inventory changed (a host added, removed
+or edited) or `HOST:latest` now names a newer backup. Call the tool again without a token to get a fresh plan.
+</details>
+
+<details>
+<summary><b>"the confirmation dialog was dismissed or could not be shown"</b></summary>
+
+The client cancelled the server's confirmation dialog without asking anyone. Claude Code does this in print mode
+(`claude -p`), and the Agent SDK and CI agents do it too. Approve in an interactive session, or start the server with
+`--no-confirm-dialog` for headless use (see the [Claude Code](#install-per-client) note).
+</details>
+
+<details>
+<summary><b>"hostpilot returned results for unexpected or duplicate hosts"</b></summary>
+
+A managed host printed output that tried to pass as other hosts' results, for example a compromised host or a broken
+login script that prints JSON. The server refuses the whole result instead of showing forged data. Run the same
+action with the `hostpilot` CLI and check that host's output and its shell startup files (`.bashrc`, profile
+scripts).
 </details>
 
 ---
@@ -928,7 +957,8 @@ No. hostpilot is agentless, like the CLI.
 All write tools need the plan → token round trip, and all of them are annotated as destructive, so expect up to
 three approvals per change (plan call, apply call, server dialog). Clients with
 elicitation (Claude Code, VS Code, Cursor) also show a dialog from the server itself. Clients without it (e.g. Zed,
-Gemini CLI, Codex) rely on their own tool-approval prompt. Don't auto-approve write tools.
+Gemini CLI, Codex) rely on their own tool-approval prompt. Headless runs (`claude -p`) cancel the server's dialog,
+see the [Claude Code](#install-per-client) note. Don't auto-approve write tools.
 
 **Can I keep production read-only and still let it fix staging?**
 Yes: `--allow-write --write-targets tag:staging`. Production stays visible but can't be changed.
