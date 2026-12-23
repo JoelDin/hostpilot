@@ -4,6 +4,49 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - unreleased
+
+### Added
+- `--json` on every command that acts on hosts: `logs`, `services` (all actions), `update`
+  (check and apply), `reboot`, `shutdown`, `run` and `backup create`, besides `status` and
+  `monitor`. Every host element now has `status` (`ok`, `failed`, `unreachable`,
+  `would_run`), `rc`, `duration_ms`, `output` (the text, control characters stripped) and
+  `error` (the most useful error line), next to the existing `host`, `address`, `os`, `ok` and
+  `data`. `--dry-run --json` returns `would_run` elements whose `output` says exactly what
+  would run.
+- JSON modes in the remote scripts: `logs.sh --json` / `logs.ps1 -Json` (entries with time,
+  level, unit and message), `services.sh list|status --json` / `services.ps1 -Json`, and
+  `update.sh check --json` / `update.ps1 -Mode check -Json` (package list, security count,
+  reboot required). Text output is unchanged.
+- `backup create --json` reports the new backup (id, path, size, sha256, method, removed old
+  backups); `backup verify`, `delete` and `prune` print JSON arrays, `backup restore --json` one
+  object.
+- `update apply --reboot-if-required`: reboots only the hosts whose update reports
+  `Reboot required: yes`; the others keep running (`--reboot` still reboots every host after a
+  successful update). With `--json`, update apply elements have `reboot_required`
+  (true/false, null when unknown) and `rebooted`.
+- `hosts list -t EXPR` lists only the hosts an expression selects (also with `--json`).
+- `history --json` (time, user, actor, client, action, targets, counts, rc, run log).
+- Audit actor: `HOSTPILOT_ACTOR` and `HOSTPILOT_ACTOR_CLIENT` are recorded in the audit log
+  (`actor=` and `client=`, before `log=`) and in the run log; `history` shows an ACTOR
+  column when present. The MCP server sets `actor=mcp`.
+- macOS and Windows (Git Bash) as the admin machine: with bash 3.2 (macOS `/bin/bash`)
+  hostpilot re-executes itself with a bash >= 4.4 from Homebrew, MacPorts, `HOSTPILOT_BASH` or
+  `PATH`, or says how to install one. No GNU-only tool is needed any more: `timeout` falls back
+  to `gtimeout` or a built-in watchdog, `sha256sum` to `shasum -a 256` or `openssl`, and
+  `readlink -f`, `stat -c`, `base64 -w0`, `date +%N` and `find -printf` were replaced.
+  The Linux code paths are unchanged.
+- CI runs the unit tests on Ubuntu, macOS and Windows (Git Bash); new unit tests for the
+  JSON contract, progress lines, the audit actor, the portability layer and the remote JSON
+  modes (Windows scripts with mocked cmdlets), and lab tests for the JSON of real hosts.
+
+### Changed
+- `HOSTPILOT_PROGRESS=1` now also prints progress for a single host and for the quick
+  `status` table; every progress line ends with the duration, also for unreachable hosts.
+- For an unreachable host the JSON `error` is the explanation (`Unreachable: TCP port ...`)
+  instead of the word `unreachable` (`status` says `unreachable`).
+- `.gitattributes` keeps LF line endings so the scripts work from a Windows checkout.
+
 ## [1.1.1] - 2026-12-21
 
 ### Changed
