@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "hostpilot": {
+      "command": "docker",
+      "args": [
+        "run", "-i", "--rm",
+        "-v", "/home/YOU/.config/hostpilot:/home/hostpilot/.config/hostpilot:ro",
+        "-v", "/home/YOU/.ssh:/home/hostpilot/.ssh:ro",
+        "-v", "/home/YOU/.local/share/hostpilot:/home/hostpilot/.local/share/hostpilot",
+        "-e", "HOSTPILOT_MCP_TARGETS=all",
+        "-e", "HOSTPILOT_MCP_ALLOW_WRITE=0",
+        "ghcr.io/joeldin/hostpilot-mcp:1.2.0"
+      ]
+    }
+  }
+}

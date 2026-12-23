@@ -1,0 +1,14 @@
+# Append to ~/.codex/config.toml (or .codex/config.toml in a trusted project).
+[mcp_servers.hostpilot]
+command = "uvx"
+args = ["--from", "git+https://github.com/JoelDin/hostpilot@v1.2.0", "hostpilot-mcp"]
+# The first start clones and builds the package: give it time.
+startup_timeout_sec = 120
+# Fleet operations (updates, backups) can take minutes; the default is 60 s.
+tool_timeout_sec = 1800
+# Codex prompts for every tool that is not marked read-only.
+default_tools_approval_mode = "writes"
+
+[mcp_servers.hostpilot.env]
+HOSTPILOT_MCP_TARGETS = "all"
+HOSTPILOT_MCP_ALLOW_WRITE = "0"

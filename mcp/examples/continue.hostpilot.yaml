@@ -1,0 +1,15 @@
+# Save as .continue/mcpServers/hostpilot.yaml (MCP tools are used in agent mode only).
+name: hostpilot
+version: 1.2.0
+schema: v1
+mcpServers:
+  - name: hostpilot
+    type: stdio
+    command: uvx
+    args:
+      - "--from"
+      - "git+https://github.com/JoelDin/hostpilot@v1.2.0"
+      - "hostpilot-mcp"
+    env:
+      HOSTPILOT_MCP_TARGETS: "all"
+      HOSTPILOT_MCP_ALLOW_WRITE: "0"
