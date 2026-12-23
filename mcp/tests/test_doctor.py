@@ -132,3 +132,10 @@ def test_error_line_prefers_cli_errors() -> None:
     assert _error_line(out, 2) == "error: SSH_KEY '/k' is not readable"
     assert _error_line("just this\n", 1) == "just this"
     assert _error_line("", 3) == "rc=3"
+
+
+def test_client_config_carries_no_confirm_dialog() -> None:
+    """Review 2, M1: doctor's config keeps --no-confirm-dialog."""
+    cfg = client_config(Settings(allow_write=True, confirm_dialog=False))
+    assert cfg["mcpServers"]["hostpilot"]["env"]["HOSTPILOT_MCP_CONFIRM_DIALOG"] == "0"
+    assert "HOSTPILOT_MCP_CONFIRM_DIALOG" not in json.dumps(client_config(Settings(allow_write=True)))

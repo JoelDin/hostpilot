@@ -11,17 +11,29 @@ confirmation_token, nothing executed; second call with the token -> optional use
 from typing import Annotated, Any, Literal
 
 from mcp.server import MCPServer
-from mcp.server.mcpserver import Context, ElicitationResult, Resolve
+from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, ToolAnnotations
 from pydantic import Field
 
-from hostpilot_mcp.confirm import Confirmation, make_confirm_resolver
+from hostpilot_mcp.confirm import (
+    ConfirmApplyUpdates,
+    ConfirmCreateBackup,
+    ConfirmDeleteBackups,
+    ConfirmManageService,
+    ConfirmPruneBackups,
+    ConfirmRebootHosts,
+    ConfirmRestoreBackup,
+    ConfirmRunCommand,
+    ConfirmShutdownHosts,
+    bind,
+)
 from hostpilot_mcp.models import ActionResult
 from hostpilot_mcp.safety import (
     normalize_destination,
     resolve_backup_ref,
     validate_backup_id,
+    validate_backup_paths,
     validate_service_name,
 )
 from hostpilot_mcp.service import Hostpilot
@@ -48,8 +60,7 @@ def _annotations(*, destructive: bool, idempotent: bool = False, remote: bool = 
 def register_write_tools(server: MCPServer, hp: Hostpilot) -> None:
     """Register the state-changing tools on ``server`` (call only when writes are allowed)."""
 
-    def confirm(tool: str) -> Any:
-        return Annotated[ElicitationResult[Confirmation], Resolve(make_confirm_resolver(tool, hp.tokens))]
+    bind(server, hp)
 
     async def write_hosts(targets: str, ctx: Context) -> list[str]:
         return hp.policy.resolve_write(targets, await hp.inventory(ctx))
@@ -62,7 +73,7 @@ def register_write_tools(server: MCPServer, hp: Hostpilot) -> None:
         ],
         targets: WriteTargets,
         ctx: Context,
-        confirmation: confirm("manage_service"),
+        confirmation: ConfirmManageService,
         confirmation_token: Token = "",
     ) -> Result:
         """Start, stop or restart a service (systemd on Linux, Windows services) on the selected hosts.
@@ -82,7 +93,7 @@ def register_write_tools(server: MCPServer, hp: Hostpilot) -> None:
     async def apply_updates(
         targets: WriteTargets,
         ctx: Context,
-        confirmation: confirm("apply_updates"),
+        confirmation: ConfirmApplyUpdates,
         reboot_if_required: Annotated[
             bool,
             Field(
@@ -118,7 +129,7 @@ def register_write_tools(server: MCPServer, hp: Hostpilot) -> None:
     async def reboot_hosts(
         targets: WriteTargets,
         ctx: Context,
-        confirmation: confirm("reboot_hosts"),
+        confirmation: ConfirmRebootHosts,
         confirmation_token: Token = "",
     ) -> Result:
         """Reboot the selected hosts (services on them become unavailable for a while).
@@ -135,7 +146,7 @@ def register_write_tools(server: MCPServer, hp: Hostpilot) -> None:
     async def shutdown_hosts(
         targets: WriteTargets,
         ctx: Context,
-        confirmation: confirm("shutdown_hosts"),
+        confirmation: ConfirmShutdownHosts,
         confirmation_token: Token = "",
     ) -> Result:
         """Power off the selected hosts. They will NOT come back without physical/console access.
@@ -154,7 +165,7 @@ def register_write_tools(server: MCPServer, hp: Hostpilot) -> None:
     async def create_backup(
         targets: WriteTargets,
         ctx: Context,
-        confirmation: confirm("create_backup"),
+        confirmation: ConfirmCreateBackup,
         paths: Annotated[
             str,
             Field(
@@ -170,11 +181,31 @@ def register_write_tools(server: MCPServer, hp: Hostpilot) -> None:
         Two steps: call without confirmation_token to get a dry-run plan and a token (nothing runs); show the
         plan to the user; only if they approve, call again with identical arguments and the token.
         """
+        clean_paths = validate_backup_paths(paths) if paths.strip() else ""
         hosts = await write_hosts(targets, ctx)
         args = {"targets": targets, "paths": paths, "confirmation_token": confirmation_token}
-        cli = ["backup", "create", "-t", ",".join(hosts)] + (["--paths", paths] if paths.strip() else [])
-        what = "back up " + (f"'{paths.strip()}'" if paths.strip() else "the configured paths")
+        cli = ["backup", "create", "-t", ",".join(hosts)] + (["--paths", clean_paths] if clean_paths else [])
+        what = "back up " + (repr(clean_paths) if clean_paths else "the configured paths")
+        what += retention_note(hosts, await backup_index(ctx))
         return await hp.write("create_backup", args, hosts, cli, what, ctx, confirmation, long=True)
+
+    def retention_note(hosts: list[str], index: list[dict[str, Any]]) -> str:
+        """What BACKUP_RETENTION would delete after the new backups (computed from backup list)."""
+        keep = hp.backup_retention()
+        if keep is None:
+            return (
+                "; afterwards BACKUP_RETENTION (hostpilot.conf) may delete the oldest backups of these hosts"
+            )
+        if keep == 0:
+            return "; BACKUP_RETENTION=0: no old backup is deleted"
+        doomed: list[str] = []
+        for h in hosts:
+            ids = [str(b.get("id")) for b in index if str(b.get("host")) == h]  # oldest first
+            doomed += ids[: max(0, len(ids) + 1 - keep)]
+        if not doomed:
+            return f"; BACKUP_RETENTION={keep}: no old backup would be deleted"
+        shown = ", ".join(doomed[:10]) + (f" and {len(doomed) - 10} more" if len(doomed) > 10 else "")
+        return f"; BACKUP_RETENTION={keep} then DELETES the oldest backup(s): {shown}"
 
     async def backup_index(ctx: Context) -> list[dict[str, Any]]:
         payload, _ = await hp.run_json(["backup", "list"], ctx)
@@ -182,21 +213,22 @@ def register_write_tools(server: MCPServer, hp: Hostpilot) -> None:
 
     def concrete_backup(ref: str, index: list[dict[str, Any]], visible: set[str]) -> tuple[str, str]:
         validate_backup_id(ref)  # its own, precise error for paths and odd characters
+        # Only the visible hosts' backups exist as far as this server is concerned.
+        mine = [b for b in index if str(b.get("host")) in visible]
         try:
-            bid, host = resolve_backup_ref(ref, index)
-        except ToolError:
+            return resolve_backup_ref(ref, mine)
+        except ToolError as exc:
+            if "did you mean" in str(exc):
+                raise
             raise ToolError(
                 f"unknown or not allowed backup id '{ref}'. Use list_backups to see the ids."
             ) from None
-        if host not in visible:
-            raise ToolError(f"unknown or not allowed backup id '{ref}'. Use list_backups to see the ids.")
-        return bid, host
 
     @tool(server, "Restore a backup", _annotations(destructive=True))
     async def restore_backup(
         backup_id: Annotated[str, Field(description="Backup id from list_backups, or HOST:latest")],
         ctx: Context,
-        confirmation: confirm("restore_backup"),
+        confirmation: ConfirmRestoreBackup,
         target_host: Annotated[
             str,
             Field(
@@ -270,7 +302,7 @@ def register_write_tools(server: MCPServer, hp: Hostpilot) -> None:
             list[str], Field(min_length=1, description="Backup ids from list_backups (or HOST:latest)")
         ],
         ctx: Context,
-        confirmation: confirm("delete_backups"),
+        confirmation: ConfirmDeleteBackups,
         confirmation_token: Token = "",
     ) -> Result:
         """Delete local backup archives (and their checksum/metadata files). Cannot be undone.
@@ -305,7 +337,7 @@ def register_write_tools(server: MCPServer, hp: Hostpilot) -> None:
         targets: WriteTargets,
         keep: Annotated[int, Field(ge=1, le=1000, description="Backups to keep per host (newest ones)")],
         ctx: Context,
-        confirmation: confirm("prune_backups"),
+        confirmation: ConfirmPruneBackups,
         confirmation_token: Token = "",
     ) -> Result:
         """Delete old local backups, keeping only the newest `keep` per host. Cannot be undone.
@@ -333,7 +365,7 @@ def register_write_tools(server: MCPServer, hp: Hostpilot) -> None:
         ],
         targets: WriteTargets,
         ctx: Context,
-        confirmation: confirm("run_command"),
+        confirmation: ConfirmRunCommand,
         sudo: Annotated[bool, Field(description="Linux: run as root through 'sudo -n'")] = False,
         confirmation_token: Token = "",
     ) -> Result:

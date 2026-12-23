@@ -23,11 +23,19 @@ class RateLimiter:
         self.clock = clock
         self._events: deque[float] = deque()
 
+    def _expire(self, now: float) -> None:
+        while self._events and now - self._events[0] >= self.window:
+            self._events.popleft()
+
+    def available(self) -> bool:
+        """Whether :meth:`acquire` would succeed now (records nothing)."""
+        self._expire(self.clock())
+        return len(self._events) < self.limit
+
     def acquire(self, what: str) -> None:
         """Record one event or raise :class:`ToolError` when over the limit."""
         now = self.clock()
-        while self._events and now - self._events[0] >= self.window:
-            self._events.popleft()
+        self._expire(now)
         if len(self._events) >= self.limit:
             wait = self.window - (now - self._events[0])
             raise ToolError(

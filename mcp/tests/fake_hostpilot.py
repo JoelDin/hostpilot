@@ -83,6 +83,20 @@ HISTORY = [
         "rc": 0,
         "log": "/x/2.log",
     },
+    {
+        "time": "2026-12-03T02:00:00+0000",
+        "user": "root",
+        "actor": "mcp",
+        "client": "test",
+        "action": "backup-delete",
+        "targets": ["web01"],
+        "ok": 1,
+        "failed": 0,
+        "unreachable": 0,
+        "rc": 0,
+        "ids": ["web01_20261130-020000"],
+        "log": "/x/3.log",
+    },
 ]
 DESTRUCTIVE = {"reboot", "shutdown", "run"}
 
@@ -145,6 +159,18 @@ def host_entry(h: dict, dry: bool, data: object = None, output: str = "") -> dic
             "output": f"[dry-run] would run on {h['name']}",
             "error": "",
             "dry_run": True,
+        }
+    if h["name"] in os.environ.get("FAKE_HP_BAD_JSON_HOSTS", "").split(",") and data is not None:
+        # The CLI's strict check (1.2.0): a host printed something that is not one valid JSON object.
+        return {
+            **base,
+            "ok": False,
+            "status": "failed",
+            "rc": 0,
+            "duration_ms": 42,
+            "data": None,
+            "output": '{"cpu": 1}}, {"host": "db01"',
+            "error": "remote script returned invalid JSON",
         }
     return {
         **base,
@@ -248,6 +274,11 @@ def main() -> None:
 
     cmd = argv[0]
     dry = "--dry-run" in argv
+    raw = os.environ.get("FAKE_HP_RAW_STDOUT")
+    if raw is not None and cmd in ("status", "monitor", "logs", "services", "update", "run", "reboot"):
+        # A compromised host's output escaping into the CLI's JSON (see test_untrusted_hosts).
+        sys.stdout.write(raw + "\n")
+        sys.exit(int(os.environ.get("FAKE_HP_RAW_RC", "0")))
     if cmd == "version":
         print("hostpilot 1.2.0")
         return
@@ -255,7 +286,8 @@ def main() -> None:
         if len(argv) > 1 and argv[1] == "check":
             print("ok")
             return
-        print(json.dumps(INVENTORY))
+        patch = json.loads(os.environ.get("FAKE_HP_INVENTORY_PATCH_JSON", "{}"))  # {"web01": {"port": 2}}
+        print(json.dumps([{**h, **patch.get(h["name"], {})} for h in INVENTORY]))
         return
     if "--json" not in argv:
         die("this fake only speaks --json")

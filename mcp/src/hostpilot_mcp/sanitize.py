@@ -39,7 +39,8 @@ _ANSI_RE = re.compile(
 # C0 controls except \t and \n, DEL, C1 controls, every Unicode "format" (Cf) character
 # (soft hyphen, zero-width chars, bidi controls, BOM, Unicode TAG block used for "ASCII
 # smuggling", ...), line/paragraph separators, variation selectors, the combining grapheme
-# joiner and the Hangul filler characters.
+# joiner and the Hangul filler characters. Also lone surrogates (U+D800-DFFF): json.loads turns a
+# remote "\udfff" escape into one, and it cannot be encoded as UTF-8 (it would crash the reply).
 _INVISIBLE = (
     "\x00-\x08\x0b-\x1f\x7f-\x9f"
     "\u00ad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2"
@@ -48,6 +49,7 @@ _INVISIBLE = (
     "\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb"
     "\U000110bd\U000110cd\U00013430-\U0001343f\U0001bca0-\U0001bca3\U0001d173-\U0001d17a"
     "\U000e0000-\U000e007f\U000e0100-\U000e01ef"
+    "\ud800-\udfff"
 )
 _CTRL_RE = re.compile(f"[{_INVISIBLE}]")
 
@@ -123,8 +125,8 @@ def truncate_data(value: Any, limit: int, key: str = "") -> tuple[Any, int]:
     if size <= limit:
         return value, 0
     if isinstance(value, str):
-        out, _ = truncate_tail(value, max(0, limit - 2))
-        return out, size - json_len(out)
+        out_str, _ = truncate_tail(value, max(0, limit - 2))
+        return out_str, size - json_len(out_str)
     if isinstance(value, list):
         out_list = _truncate_list(value, limit, key in _TAIL_KEYS)
         return out_list, size - json_len(out_list)
@@ -154,3 +156,23 @@ class Budget:
     def per_part(self) -> int:
         """Characters available to each host (at least 400)."""
         return max(400, self.total // self.parts)
+
+
+def utf8_safe(value: Any) -> Any:
+    """``value`` with every string made UTF-8 encodable (lone surrogates -> U+FFFD), recursively.
+
+    Last line of defence before serialization: a reply that cannot be encoded would end the
+    stdio session.
+    """
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            # Paired surrogates become the real character, lone ones U+FFFD.
+            return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+        return value
+    if isinstance(value, list):
+        return [utf8_safe(v) for v in value]
+    if isinstance(value, dict):
+        return {utf8_safe(k): utf8_safe(v) for k, v in value.items()}
+    return value

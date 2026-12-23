@@ -55,6 +55,10 @@ def fake_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeLog:
         "FAKE_HP_EXTRA_BACKUPS_JSON",
         "FAKE_HP_SLEEP_ON_APPLY",
         "FAKE_HP_HISTORY_JSON",
+        "FAKE_HP_RAW_STDOUT",
+        "FAKE_HP_BAD_JSON_HOSTS",
+        "FAKE_HP_INVENTORY_PATCH_JSON",
+        "FAKE_HP_RAW_RC",
         "HOSTPILOT_ACTOR_CLIENT",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -62,8 +66,9 @@ def fake_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeLog:
 
 
 @pytest.fixture
-def base_settings(fake_log: FakeLog) -> Settings:
-    return Settings(hostpilot_bin=str(FAKE), timeout=30, long_timeout=30)
+def base_settings(fake_log: FakeLog, tmp_path: Path) -> Settings:
+    # An empty config dir: nothing in the tests may depend on the developer's own hostpilot config.
+    return Settings(hostpilot_bin=str(FAKE), config_dir=str(tmp_path / "cfg"), timeout=30, long_timeout=30)
 
 
 @pytest.fixture

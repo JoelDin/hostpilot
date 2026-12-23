@@ -112,6 +112,7 @@ class HostInfo(BaseModel):
 class HostList(BaseModel):
     """Inventory hosts visible to this server."""
 
+    notice: Notice = DATA_NOTICE
     count: int
     visible_targets: str = Field(description="The --targets expression limiting what this server may see")
     hosts: list[HostInfo]
@@ -162,6 +163,9 @@ class HistoryRecord(BaseModel):
     failed: int = 0
     unreachable: int = 0
     rc: int = 0
+    ids: list[str] = Field(
+        default_factory=list, description="Backup ids a backup-verify / backup-delete worked on"
+    )
     log: str = ""
 
 

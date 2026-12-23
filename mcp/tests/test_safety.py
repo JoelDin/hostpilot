@@ -16,6 +16,7 @@ from hostpilot_mcp.safety import (
     resolve_backup_ref,
     resolve_targets,
     validate_backup_id,
+    validate_backup_paths,
     validate_service_name,
 )
 
@@ -258,8 +259,103 @@ INDEX = [
 def test_resolve_backup_ref() -> None:
     assert resolve_backup_ref("web01_20261201-020000", INDEX) == ("web01_20261201-020000", "web01")
     assert resolve_backup_ref("web01:latest", INDEX) == ("web01_20261202-020000", "web01")
-    assert resolve_backup_ref("db01", INDEX) == ("db01_20261201-020000", "db01")
+    # m3: a bare host name is refused, like the CLI does
+    with pytest.raises(ToolError, match=r"did you mean db01:latest\?"):
+        resolve_backup_ref("db01", INDEX)
     with pytest.raises(ToolError, match="unknown backup"):
         resolve_backup_ref("web03:latest", INDEX)
     with pytest.raises(ToolError, match="unknown backup"):
         resolve_backup_ref("web01_20990101-000000", INDEX)
+
+
+# ---------------------------------------------------------------- review 2
+
+
+@pytest.mark.parametrize(
+    "dest",
+    [
+        "C:\\Windows::$INDEX_ALLOCATION",  # NTFS alternate data stream alias of the directory
+        "C:\\Windows::$INDEX_ALLOCATION\\x",
+        "C:\\.::$INDEX_ALLOCATION",
+        "C:\\restore:stream",
+        "C:\\PROGRA~1\\x",  # 8.3 short names
+        "C:\\PROGRA~2",
+        "C:\\WINDOW~1\\x",
+        "C:\\NUL",  # reserved device names, with or without an extension, any component
+        "C:\\CON\\x",
+        "C:\\restore\\aux.txt",
+        "C:\\restore\\com1",
+        "C:\\restore\\LPT9.log",
+        "C:\\restore\\nul \\x",
+        "C:\\restore\\COM\u00b9",
+        "C:\\x|y",  # characters Windows forbids / treats as wildcards
+        "C:\\x*",
+        "C:\\x?",
+        'C:\\x"y',
+        "C:\\<x>",
+    ],
+)
+def test_windows_destination_refused_round2(dest: str) -> None:
+    """Review 2, m1."""
+    with pytest.raises(ToolError):
+        normalize_destination(dest, windows=True)
+
+
+@pytest.mark.parametrize(
+    "dest", ["C:\\restore\\console", "C:\\restore\\com10", "C:\\my~files\\x", "D:\\a (b)\\c-d_e"]
+)
+def test_windows_destination_near_misses_ok(dest: str) -> None:
+    assert not normalize_destination(dest, windows=True).is_root
+
+
+@pytest.mark.parametrize("dest", ["/var/run/x", "/var/run", "/var/lock/x", "//var//lock//y/"])
+def test_posix_symlinks_to_pseudo_fs_refused(dest: str) -> None:
+    """Review 2, m2: /var/run -> /run and /var/lock -> /run/lock."""
+    with pytest.raises(ToolError, match="pseudo filesystem"):
+        normalize_destination(dest, windows=False)
+
+
+def test_posix_var_ok() -> None:
+    assert normalize_destination("/var/tmp/restore", windows=False) == "/var/tmp/restore"
+    assert normalize_destination("/var/running/x", windows=False) == "/var/running/x"
+
+
+def test_latest_follows_the_cli_order() -> None:
+    """Review 2, m4: the CLI lists oldest first, ordering counters numerically (_9 before _10) and
+    ignoring UTC offsets; string max() would pick _9 here."""
+    index = [
+        {"id": "web01_20261201-020000_9", "host": "web01", "created": "2026-12-01T03:00:00+0100"},
+        {"id": "web01_20261201-020000_10", "host": "web01", "created": "2026-12-01T02:00:00+0000"},
+        {"id": "db01_20261201-020000", "host": "db01", "created": "2026-12-01T02:00:00+0000"},
+    ]
+    assert resolve_backup_ref("web01:latest", index) == ("web01_20261201-020000_10", "web01")
+
+
+def test_bare_host_is_not_a_backup_id() -> None:
+    """Review 2, m3 (like the CLI's strict backup_resolve)."""
+    with pytest.raises(ToolError, match="did you mean web01:latest"):
+        resolve_backup_ref("web01", INDEX)
+
+
+@pytest.mark.parametrize("paths", ["/etc", "/etc /srv/app", "C:\\inetpub;D:\\data", "C:/x", "  /etc  "])
+def test_backup_paths_ok(paths: str) -> None:
+    assert validate_backup_paths(paths) == paths.strip()
+
+
+@pytest.mark.parametrize(
+    ("paths", "needle"),
+    [
+        ("/etc\n/srv", "line-break"),
+        ("/etc\r/srv", "line-break"),
+        ("/etc\u2028x", "invisible"),
+        ("/etc\u200b", "invisible"),
+        ("/etc\x1b[2J", "control"),
+        ("etc", "absolute"),
+        ("/etc ~/x", "absolute"),
+        ("C:\\x;inetpub", "absolute"),
+    ],
+)
+def test_backup_paths_refused(paths: str, needle: str) -> None:
+    """Review 2, m5."""
+    with pytest.raises(ToolError, match=needle):
+        validate_backup_paths(paths)

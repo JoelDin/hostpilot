@@ -73,6 +73,8 @@ def _policy_env(settings: Settings, container: bool = False) -> dict[str, str]:
         env["HOSTPILOT_MCP_ALLOW_RUN"] = "1"
     if settings.allow_restore_in_place:
         env["HOSTPILOT_MCP_ALLOW_RESTORE_IN_PLACE"] = "1"
+    if not settings.confirm_dialog:
+        env["HOSTPILOT_MCP_CONFIRM_DIALOG"] = "0"
     return env
 
 

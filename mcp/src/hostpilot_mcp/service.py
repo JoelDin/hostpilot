@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import anyio
@@ -21,6 +24,7 @@ from mcp.server.mcpserver import (
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent
 from pydantic import BaseModel
+from pydantic_core import PydanticSerializationError
 
 from hostpilot_mcp.cli_runner import CliNotFoundError, CliResult, CliRunner, CliTimeoutError
 from hostpilot_mcp.config import Settings
@@ -28,7 +32,15 @@ from hostpilot_mcp.confirm import Confirmation, NotAsked
 from hostpilot_mcp.models import ActionResult, FleetResult, HostResult, Summary
 from hostpilot_mcp.ratelimit import MAX_CLI_RUNS_PER_MINUTE, MAX_WRITE_CALLS_PER_MINUTE, RateLimiter
 from hostpilot_mcp.safety import Host, Policy, TokenManager
-from hostpilot_mcp.sanitize import UNTRUSTED_NOTE, Budget, clean, clean_data, truncate_data, truncate_tail
+from hostpilot_mcp.sanitize import (
+    UNTRUSTED_NOTE,
+    Budget,
+    clean,
+    clean_data,
+    truncate_data,
+    truncate_tail,
+    utf8_safe,
+)
 
 log = logging.getLogger("hostpilot_mcp")
 
@@ -77,7 +89,12 @@ def to_call_result(model: BaseModel, untrusted: bool = True) -> CallToolResult:
     The note is also inside the structured result (``notice``), for clients that only pass
     ``structuredContent`` to the model.
     """
-    data = model.model_dump(mode="json")
+    try:
+        data = model.model_dump(mode="json")
+    except (PydanticSerializationError, UnicodeError, ValueError):
+        data = model.model_dump()
+    # Never let host output make the reply unencodable (that would end the stdio session).
+    data = utf8_safe(data)
     blocks = [TextContent(type="text", text=json.dumps(data, ensure_ascii=False, separators=(",", ":")))]
     if untrusted:
         blocks.insert(0, TextContent(type="text", text=UNTRUSTED_NOTE))
@@ -193,6 +210,31 @@ class Hostpilot:
         )
         return cls(settings, runner, policy)
 
+    @property
+    def confirm_dialog(self) -> bool:
+        """Whether write tools ask the user through elicitation (off: ``--no-confirm-dialog``)."""
+        return self.settings.confirm_dialog
+
+    def backup_retention(self) -> int | None:
+        """BACKUP_RETENTION from hostpilot.conf (default 7), or None when the file can't be read here.
+
+        Best effort, for the create_backup plan only: the CLI applies the real value.
+        """
+        base = self.settings.config_dir or os.environ.get("HOSTPILOT_CONFIG_DIR", "")
+        if not base:
+            xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+            base = os.path.join(xdg, "hostpilot")
+        try:
+            text = Path(base, "hostpilot.conf").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        value = 7
+        for line in text.splitlines():
+            m = re.match(r"""^\s*BACKUP_RETENTION\s*=\s*["']?(\d+)["']?\s*(?:#.*)?$""", line)
+            if m:
+                value = int(m.group(1))
+        return value
+
     # ---- running -------------------------------------------------------------------------
 
     async def run(
@@ -248,8 +290,9 @@ class Hostpilot:
         except json.JSONDecodeError:
             snippet = clean(out[:300]) or clean(res.error_message())
             raise ToolError(
-                f"hostpilot did not return valid JSON (exit code {res.rc}); is the CLI version 1.2.0 or newer? "
-                f"Output started with: {snippet!r}"
+                f"hostpilot did not return valid JSON (exit code {res.rc}). Usually a managed host printed "
+                "malformed output (or the CLI is older than 1.2.0); run the same action with the hostpilot "
+                f"CLI to see which host. Output started with: {snippet!r}"
             ) from None
 
     async def inventory(self, ctx: Context | None = None) -> list[Host]:
@@ -275,13 +318,22 @@ class Hostpilot:
         results = [host_result(o, share) for o in items]
         return results, sum(r.truncated_chars for r in results)
 
-    async def shape(self, payload: Any) -> tuple[list[HostResult], int]:
-        """:meth:`host_results` on a worker thread (sanitizing big outputs is CPU work)."""
-        return await anyio.to_thread.run_sync(self.host_results, payload)
+    async def shape(
+        self, payload: Any, expected: Sequence[str], *, executed: bool = False
+    ) -> tuple[list[HostResult], int]:
+        """:meth:`host_results` on a worker thread (sanitizing big outputs is CPU work).
 
-    async def fleet(self, action: str, payload: Any, rc: int) -> FleetResult:
+        The results must name only ``expected`` hosts, each at most once. Anything else means a
+        managed host's output escaped its field and forged entries (for other hosts, maybe ones
+        this server must not even show): the whole result is refused rather than shown.
+        """
+        results, dropped = await anyio.to_thread.run_sync(self.host_results, payload)
+        check_result_hosts([r.host for r in results], expected, executed=executed)
+        return results, dropped
+
+    async def fleet(self, action: str, payload: Any, rc: int, expected: Sequence[str]) -> FleetResult:
         """A :class:`FleetResult` from a host-command payload."""
-        hosts, dropped = await self.shape(payload)
+        hosts, dropped = await self.shape(payload, expected)
         summary = summarize(hosts)
         return FleetResult(
             action=action,
@@ -299,9 +351,16 @@ class Hostpilot:
     ) -> CallToolResult:
         """Run a read-only host command on explicit, already-checked host names."""
         payload, rc = await self.run_json([*args, "-t", ",".join(targets)], ctx, long=long)
-        return to_call_result(await self.fleet(action, payload, rc))
+        return to_call_result(await self.fleet(action, payload, rc, targets))
 
     # ---- write flow ----------------------------------------------------------------------
+
+    async def binding(
+        self, hosts: Sequence[str], backup_ids: Sequence[str], ctx: Context | None
+    ) -> list[str]:
+        """Token binding for ``hosts`` as they are in the inventory right now (see :func:`_binding`)."""
+        by_name = {h.name: h for h in await self.inventory(ctx)}
+        return _binding([by_name.get(n, n) for n in hosts], backup_ids)
 
     async def plan(
         self,
@@ -315,9 +374,9 @@ class Hostpilot:
     ) -> CallToolResult:
         """Step 1 of a write tool: dry run, then a confirmation token. Nothing is executed."""
         payload, rc = await self.run_json(with_flags(cli_args, "--dry-run"), ctx)
-        plan, dropped = await self.shape(payload)
+        plan, dropped = await self.shape(payload, hosts)
         summary_line = f"{what} on {len(hosts)} host(s): {', '.join(hosts)}"
-        token = self.tokens.issue(tool, args, _binding(hosts, backup_ids), summary_line)
+        token = self.tokens.issue(tool, args, await self.binding(hosts, backup_ids, ctx), summary_line)
         result = ActionResult(
             status="confirmation_required",
             tool=tool,
@@ -338,15 +397,10 @@ class Hostpilot:
         )
         return to_call_result(result)
 
-    def cancelled(self, tool: str, hosts: list[str], reason: str) -> CallToolResult:
-        """Result when the user declined the confirmation dialog."""
+    def cancelled(self, tool: str, hosts: list[str], message: str) -> CallToolResult:
+        """Result when the confirmation dialog did not end in an approval."""
         return to_call_result(
-            ActionResult(
-                status="cancelled",
-                tool=tool,
-                targets=hosts,
-                message=f"Nothing was executed: {reason}. Do not retry unless the user asks again.",
-            ),
+            ActionResult(status="cancelled", tool=tool, targets=hosts, message=message),
             untrusted=False,
         )
 
@@ -363,7 +417,7 @@ class Hostpilot:
     ) -> CallToolResult:
         """Step 2 of a write tool (token already consumed): run for real with ``--yes``."""
         payload, rc = await self.run_json(with_flags(cli_args, "--yes"), ctx, long=long, write=True)
-        results, dropped = await self.shape(payload)
+        results, dropped = await self.shape(payload, hosts, executed=True)
         summary = summarize(results)
         how = (
             "confirmed by the user in the client's dialog"
@@ -408,22 +462,62 @@ class Hostpilot:
         token = str(args.get("confirmation_token") or "")
         if not token:
             return await self.plan(tool, args, hosts, cli_args, what, ctx, backup_ids)
-        bound = _binding(hosts, backup_ids)
+        bound = await self.binding(hosts, backup_ids, ctx)
         self.tokens.check(tool, args, bound, token)
         asked = isinstance(confirmation, AcceptedElicitation) and not isinstance(confirmation.data, NotAsked)
-        declined = isinstance(confirmation, DeclinedElicitation | CancelledElicitation) or (
-            asked and isinstance(confirmation, AcceptedElicitation) and not confirmation.data.confirm
-        )
+        unticked = asked and isinstance(confirmation, AcceptedElicitation) and not confirmation.data.confirm
         self.tokens.consume(tool, args, bound, token)
-        if declined:
+        if isinstance(confirmation, DeclinedElicitation) or unticked:
             log.info("%s: the user declined the confirmation dialog", tool)
-            return self.cancelled(tool, hosts, "the user declined the confirmation")
+            return self.cancelled(
+                tool,
+                hosts,
+                "Nothing was executed: the user declined the confirmation dialog. "
+                "Do not retry unless the user asks again.",
+            )
+        if isinstance(confirmation, CancelledElicitation):
+            log.info("%s: the confirmation dialog was cancelled or could not be shown", tool)
+            return self.cancelled(
+                tool,
+                hosts,
+                "Nothing was executed: the confirmation dialog was dismissed or could not be shown (for "
+                "example a non-interactive or print-mode client cancels it automatically). This is not a "
+                "decision by the user. Tell the user, and ask them to approve in an interactive session; "
+                "the server operator can also start the server with --no-confirm-dialog for headless use, "
+                "where the plan + confirmation_token step is the only confirmation.",
+            )
         log.info("%s: executing on %s", tool, ",".join(hosts))
         return await self.execute(
             tool, hosts, cli_args, ctx, long=long, confirmed_by_user=asked, backup_ids=backup_ids
         )
 
 
-def _binding(hosts: Sequence[str], backup_ids: Sequence[str]) -> list[str]:
-    """What a token is bound to besides the arguments: the hosts and the concrete backup ids."""
-    return [*hosts, *(f"backup:{b}" for b in backup_ids)]
+def _binding(hosts: Sequence[Host | str], backup_ids: Sequence[str]) -> list[str]:
+    """What a token is bound to besides the arguments: each host as it is in the inventory (name,
+    address, port, user, OS) and the concrete backup ids."""
+    parts = [h if isinstance(h, str) else f"{h.name}|{h.address}|{h.port}|{h.user}|{h.os}" for h in hosts]
+    return [*parts, *(f"backup:{b}" for b in backup_ids)]
+
+
+def check_result_hosts(names: Sequence[str], expected: Sequence[str], *, executed: bool = False) -> None:
+    """Refuse CLI results that name hosts outside ``expected`` or name a host twice (forged entries)."""
+    allowed = set(expected)
+    seen: set[str] = set()
+    suspicious: list[str] = []
+    for name in names:
+        if name not in allowed or name in seen:
+            suspicious.append(name)
+        seen.add(name)
+    if not suspicious:
+        return
+    shown = ", ".join(repr(n[:64]) for n in dict.fromkeys(suspicious))
+    ran = (
+        " The action WAS executed; check the hosts (get_history, check_status) before doing anything else."
+        if executed
+        else ""
+    )
+    raise ToolError(
+        f"hostpilot returned results for unexpected or duplicate hosts ({shown}) for a request on "
+        f"{', '.join(expected) or 'no hosts'}. A managed host probably printed output that forged other "
+        f"entries, so the result is not shown.{ran} Inspect the hosts' output with the hostpilot CLI."
+    )

@@ -38,6 +38,7 @@ class Settings:
     write_targets: str = ""
     allow_run: bool = False
     allow_restore_in_place: bool = False
+    confirm_dialog: bool = True
     transport: Transport = "stdio"
     host: str = "127.0.0.1"
     port: int = 8765
@@ -95,11 +96,16 @@ class Settings:
             "run_command_enabled": self.allow_run,
             "restore_in_place_allowed": self.allow_restore_in_place,
             "confirmation": "two-step: plan (dry run) -> confirmation_token -> apply; "
-            "plus a user prompt when the client supports elicitation",
+            + (
+                "plus a confirmation dialog (elicitation) when the client supports it"
+                if self.confirm_dialog
+                else "no confirmation dialog (--no-confirm-dialog): the token step is the only confirmation"
+            ),
+            "confirm_dialog": self.confirm_dialog,
             "max_output_chars": self.max_output_chars,
             **({"http_allowed_hosts": self.allowed_host_list} if self.allowed_host_list else {}),
             "timeouts_seconds": {"read": self.timeout, "long": self.long_timeout},
-            "rate_limits_per_minute": {
+            "rate_limits_per_minute_per_server_process": {
                 "hostpilot_runs": MAX_CLI_RUNS_PER_MINUTE,
                 "write_tool_calls": MAX_WRITE_CALLS_PER_MINUTE,
             },
@@ -162,6 +168,8 @@ def from_env(env: Mapping[str, str]) -> Settings:
         write_targets=env.get("HOSTPILOT_MCP_WRITE_TARGETS", "").strip(),
         allow_run=_env_bool(env, "HOSTPILOT_MCP_ALLOW_RUN"),
         allow_restore_in_place=_env_bool(env, "HOSTPILOT_MCP_ALLOW_RESTORE_IN_PLACE"),
+        confirm_dialog=not env.get("HOSTPILOT_MCP_CONFIRM_DIALOG", "").strip()
+        or _env_bool(env, "HOSTPILOT_MCP_CONFIRM_DIALOG"),
         transport=transport,  # type: ignore[arg-type]
         host=env.get("HOSTPILOT_MCP_HOST", "").strip() or "127.0.0.1",
         port=_env_int(env, "HOSTPILOT_MCP_PORT", 8765),
@@ -223,6 +231,13 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="allow restores to / or C:\\ instead of only a staging dir [HOSTPILOT_MCP_ALLOW_RESTORE_IN_PLACE=1]",
+    )
+    a(
+        "--confirm-dialog",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="ask the user in a dialog (elicitation) before a write runs, default on; --no-confirm-dialog "
+        "for headless clients that cancel every dialog: the plan + token step stays [HOSTPILOT_MCP_CONFIRM_DIALOG=0]",
     )
     a("--transport", choices=["stdio", "http"], help="stdio (default) or http [HOSTPILOT_MCP_TRANSPORT]")
     a("--host", help="HTTP bind address, default 127.0.0.1 [HOSTPILOT_MCP_HOST]")

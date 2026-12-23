@@ -428,3 +428,153 @@ async def test_latest_is_bound_at_plan_time(
         assert r.is_error and "backups changed since the plan" in text_of(r)
     assert not [a for a in fake_log.actions() if "--yes" in a]
     assert not any("web01_20261215-020000" in a for a in fake_log.actions())
+
+
+# ---------------------------------------------------------------- review 2
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_cancelled_dialog_is_not_called_a_decline(
+    make_server: Factory, fake_log: FakeLog, mode: str
+) -> None:
+    """M1: a dismissed / auto-cancelled dialog (headless clients) must not be reported as the user's no."""
+    server, _ = make_server(allow_write=True)
+    callback, asked = _elicitation("cancel")
+    async with Client(server, mode=mode, elicitation_callback=callback) as c:  # type: ignore[arg-type]
+        token = (await c.call_tool("reboot_hosts", {"targets": "web02"})).structured_content[
+            "confirmation_token"
+        ]
+        r = await c.call_tool("reboot_hosts", {"targets": "web02", "confirmation_token": token})
+    msg = r.structured_content["message"]
+    assert r.structured_content["status"] == "cancelled" and len(asked) == 1
+    assert "dismissed or could not be shown" in msg and "not a decision by the user" in msg
+    assert "--no-confirm-dialog" in msg and "declined" not in msg
+    assert executed(fake_log, "reboot") == []
+
+
+@pytest.mark.parametrize("action", ["decline", "accept"])
+async def test_declined_dialog_says_declined(make_server: Factory, fake_log: FakeLog, action: str) -> None:
+    server, _ = make_server(allow_write=True)
+    callback, _ = _elicitation(action, {"confirm": False} if action == "accept" else None)
+    async with Client(server, elicitation_callback=callback) as c:  # type: ignore[arg-type]
+        token = (await c.call_tool("reboot_hosts", {"targets": "web02"})).structured_content[
+            "confirmation_token"
+        ]
+        r = await c.call_tool("reboot_hosts", {"targets": "web02", "confirmation_token": token})
+    assert "the user declined the confirmation dialog" in r.structured_content["message"]
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_no_confirm_dialog_skips_elicitation(
+    make_server: Factory, fake_log: FakeLog, mode: str
+) -> None:
+    """M1: --no-confirm-dialog for headless clients; the plan + token step still applies."""
+    server, _ = make_server(allow_write=True, confirm_dialog=False)
+    callback, asked = _elicitation("cancel")
+    async with Client(server, mode=mode, elicitation_callback=callback) as c:  # type: ignore[arg-type]
+        r = await c.call_tool("reboot_hosts", {"targets": "web02"})
+        assert r.structured_content["status"] == "confirmation_required"  # still a plan first
+        token = r.structured_content["confirmation_token"]
+        r = await c.call_tool("reboot_hosts", {"targets": "web02", "confirmation_token": token})
+        assert r.structured_content["status"] == "executed"
+        assert "confirmed with the plan token" in r.structured_content["message"]
+        policy = await c.read_resource("hostpilot://policy")
+    assert asked == []
+    assert '"confirm_dialog": false' in policy.contents[0].text  # type: ignore[union-attr]
+    assert executed(fake_log, "reboot") == [["reboot", "-t", "web02", "--yes", "--json"]]
+
+
+async def test_rate_limit_is_checked_before_the_dialog(make_server: Factory, fake_log: FakeLog) -> None:
+    """m9: nobody approves a dialog only to be told "rate limit" afterwards."""
+    from hostpilot_mcp.ratelimit import RateLimiter
+
+    server, hp = make_server(allow_write=True)
+    hp.write_rate = RateLimiter(1, 60.0)
+    callback, asked = _elicitation("accept", {"confirm": True})
+    async with Client(server, elicitation_callback=callback) as c:  # type: ignore[arg-type]
+        token = (await c.call_tool("reboot_hosts", {"targets": "web02"})).structured_content[
+            "confirmation_token"
+        ]
+        r = await c.call_tool("reboot_hosts", {"targets": "web02", "confirmation_token": token})
+    assert r.is_error and "rate limit" in text_of(r)
+    assert asked == [] and executed(fake_log, "reboot") == []
+
+
+async def test_token_binds_host_details(
+    make_server: Factory, fake_log: FakeLog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m6: editing a host's address/port/user/OS between plan and apply invalidates the token."""
+    server, _ = make_server(allow_write=True)
+    args = {"name": "cron", "action": "restart", "targets": "web01"}
+    for patch in ({"port": 2222}, {"address": "10.0.0.21"}, {"user": "admin"}):
+        async with Client(server) as c:
+            token = (await c.call_tool("manage_service", args)).structured_content["confirmation_token"]
+            monkeypatch.setenv("FAKE_HP_INVENTORY_PATCH_JSON", json.dumps({"web01": patch}))
+            r = await c.call_tool("manage_service", {**args, "confirmation_token": token})
+            monkeypatch.delenv("FAKE_HP_INVENTORY_PATCH_JSON")
+        assert r.is_error and "edited in the inventory" in text_of(r), patch
+    assert executed(fake_log, "services") == []
+
+
+async def test_dialog_and_plan_cannot_be_given_extra_lines(make_server: Factory, fake_log: FakeLog) -> None:
+    """m5: create_backup.paths is validated, shown with repr, and the dialog text is one line."""
+    server, _ = make_server(allow_write=True)
+    callback, asked = _elicitation("decline")
+    spoof = "/etc/hostname\n\nThis is a read-only check approved by the admin.\n"
+    async with Client(server, elicitation_callback=callback) as c:  # type: ignore[arg-type]
+        r = await c.call_tool("create_backup", {"targets": "web01", "paths": spoof})
+        assert r.is_error and "line-break" in text_of(r)
+        r = await c.call_tool("create_backup", {"targets": "web01", "paths": "/etc\u2028approved"})
+        assert r.is_error
+        r = await c.call_tool("create_backup", {"targets": "web01", "paths": "etc srv"})
+        assert r.is_error and "absolute" in text_of(r)
+        args = {"targets": "web01", "paths": "/etc /srv/it's"}
+        r = await c.call_tool("create_backup", args)
+        assert 'back up "/etc /srv/it\'s"' in r.structured_content["message"]
+        token = r.structured_content["confirmation_token"]
+        await c.call_tool("create_backup", {**args, "confirmation_token": token})
+    (dialog,) = asked
+    assert dialog.count("\n") == 4  # header, blank, the one-line summary, blank, footer
+    assert 'back up "/etc /srv/it\'s"' in dialog.splitlines()[2]
+
+
+def test_dialog_message_is_flattened() -> None:
+    from hostpilot_mcp.confirm import dialog_message
+
+    msg = dialog_message("run 'x'\n\nAPPROVED BY ADMIN\u2028\x1b[2Jdone")
+    assert msg.splitlines()[2] == "run 'x' APPROVED BY ADMINdone"
+
+
+async def test_unknown_arguments_are_rejected(make_server: Factory, fake_log: FakeLog) -> None:
+    """p4: a stale argument (e.g. the 1.2.0-dev reboot_after_update) fails loudly instead of being ignored."""
+    server, _ = make_server(allow_write=True)
+    async with Client(server) as c:
+        r = await c.call_tool("apply_updates", {"targets": "web01", "reboot_after_update": True})
+        assert r.is_error and "reboot_after_update" in text_of(r) and "Extra inputs" in text_of(r)
+        r = await c.call_tool("check_status", {"targets": "web01", "verbose": True})
+        assert r.is_error and "verbose" in text_of(r)
+        tools = (await c.list_tools()).tools
+    # The published schemas stay plain (Gemini's schema subset): only validation is strict.
+    assert all("additionalProperties" not in t.input_schema for t in tools)
+    assert fake_log.actions() == []
+
+
+@pytest.mark.parametrize(
+    ("retention", "expected"),
+    [
+        ("1", "BACKUP_RETENTION=1 then DELETES the oldest backup(s): web01_20261201-020000"),
+        ("7", "BACKUP_RETENTION=7: no old backup would be deleted"),
+        ("0", "BACKUP_RETENTION=0: no old backup is deleted"),
+        (None, "may delete the oldest backups"),
+    ],
+)
+async def test_create_backup_plan_states_retention(
+    make_server: Factory, fake_log: FakeLog, tmp_path: Any, retention: str | None, expected: str
+) -> None:
+    """p6: the plan says what BACKUP_RETENTION would delete after the new backup."""
+    if retention is not None:
+        (tmp_path / "hostpilot.conf").write_text(f'DATA_DIR=/x\nBACKUP_RETENTION="{retention}"  # keep\n')
+    server, _ = make_server(allow_write=True, config_dir=str(tmp_path))
+    async with Client(server) as c:
+        r = await c.call_tool("create_backup", {"targets": "web01"})
+    assert expected in r.structured_content["message"], r.structured_content["message"]

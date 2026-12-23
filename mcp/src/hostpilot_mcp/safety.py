@@ -25,6 +25,8 @@ from typing import Any
 
 from mcp.server.mcpserver.exceptions import ToolError
 
+from hostpilot_mcp.sanitize import clean
+
 RESERVED = frozenset({"all", "linux", "windows"})
 SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._:+-]{0,127}$")
 BACKUP_ID_RE = re.compile(r"^[A-Za-z0-9._-]+(?::latest)?$")
@@ -255,8 +257,8 @@ class TokenManager:
                 )
             if tuple(hosts) != rec.hosts:
                 raise ToolError(
-                    "the selected hosts or backups changed since the plan (the inventory changed or a "
-                    "newer backup appeared). "
+                    "the selected hosts or backups changed since the plan (a host was added, removed or "
+                    "edited in the inventory: address, port, user or OS; or a newer backup appeared). "
                     "Call the tool again without confirmation_token to get a fresh plan."
                 )
             raise ToolError("invalid confirmation_token. Call the tool again without confirmation_token.")
@@ -307,12 +309,40 @@ def validate_backup_id(backup_id: str) -> str:
     return backup_id
 
 
+def validate_backup_paths(paths: str) -> str:
+    """``create_backup.paths``: absolute paths only, nothing invisible, no line breaks.
+
+    Space separated, or ';' separated for Windows (as in ``WINDOWS_BACKUP_PATHS``). The value is
+    shown to the user in the plan and the confirmation dialog, so it must not be able to add
+    lines or hidden text there.
+    """
+    value = paths.strip()
+    if _DEST_BAD_CHARS.search(value) or clean(value) != value:
+        raise ToolError("paths contains control, line-break or invisible characters")
+    items = [p.strip() for p in (value.split(";") if ";" in value else value.split())]
+    bad = [p for p in items if p and not (p.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", p))]
+    if bad:
+        raise ToolError(
+            f"paths must be absolute (/etc /srv, or C:\\inetpub;D:\\data for Windows): {', '.join(map(repr, bad))}"
+        )
+    return value
+
+
 # --------------------------------------------------------------------------------------------
 # Restore destinations
 
-_POSIX_FORBIDDEN = ("/proc", "/sys", "/dev", "/run")
+# Pseudo filesystems, and the standard symlinks into them (/var/run -> /run, /var/lock -> /run/lock).
+_POSIX_FORBIDDEN = ("/proc", "/sys", "/dev", "/run", "/var/run", "/var/lock")
 _WINDOWS_FORBIDDEN = ("windows", "program files", "program files (x86)", "programdata")
 _DEST_BAD_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+# After the drive: ':' (NTFS alternate data streams such as C:\Windows::$INDEX_ALLOCATION) and the
+# characters Windows forbids in names (or treats as wildcards).
+_WINDOWS_BAD_CHARS = re.compile(r'[:<>"|?*]')
+_WINDOWS_SHORT_NAME = re.compile(r"~\d")  # 8.3 aliases such as PROGRA~1
+_WINDOWS_RESERVED = frozenset(
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    | {f"{dev}{n}" for dev in ("COM", "LPT") for n in [*"123456789", "\u00b9", "\u00b2", "\u00b3"]}
+)
 
 
 class Destination(str):
@@ -354,6 +384,11 @@ def normalize_destination(dest: str, windows: bool) -> Destination:
         if not m:
             raise ToolError(f"destination {raw!r} must be an absolute path with a drive letter; {hint}")
         drive, rest = m.group(1).upper(), m.group(2)
+        if _WINDOWS_BAD_CHARS.search(rest):
+            raise ToolError(
+                f"destination {raw!r} contains a character that is not allowed in a Windows path after the "
+                "drive (: < > \" | ? *); ':' would name an alternate data stream"
+            )
         parts = [p for p in rest.split("\\") if p]
         if any(p in (".", "..") or p.rstrip(". ") != p for p in parts):
             raise ToolError(
@@ -361,6 +396,13 @@ def normalize_destination(dest: str, windows: bool) -> Destination:
             )
         if not parts:
             return Destination(f"{drive}:\\", True)
+        for p in parts:
+            if _WINDOWS_SHORT_NAME.search(p):
+                raise ToolError(
+                    f"destination {raw!r}: 8.3 short names (like PROGRA~1) are not allowed; use long names"
+                )
+            if p.split(".")[0].rstrip(" ").upper() in _WINDOWS_RESERVED:
+                raise ToolError(f"destination {raw!r}: {p!r} is a reserved device name on Windows")
         if parts[0].lower() in _WINDOWS_FORBIDDEN:
             raise ToolError(f"destination {raw!r} is inside a Windows system folder; {hint}")
         return Destination(f"{drive}:\\" + "\\".join(parts), False)
@@ -375,7 +417,8 @@ def normalize_destination(dest: str, windows: bool) -> Destination:
     norm = "/" + "/".join(parts)
     if any(norm == f or norm.startswith(f + "/") for f in _POSIX_FORBIDDEN):
         raise ToolError(
-            f"destination {raw!r} is inside a pseudo filesystem (/proc, /sys, /dev, /run); {hint}"
+            f"destination {raw!r} is inside a pseudo filesystem (/proc, /sys, /dev, /run, /var/run, "
+            f"/var/lock); {hint}"
         )
     if len(parts) < 2:
         raise ToolError(f"destination {raw!r} is a top-level directory; {hint} (at least two levels deep)")
@@ -385,9 +428,10 @@ def normalize_destination(dest: str, windows: bool) -> Destination:
 def resolve_backup_ref(ref: str, index: Sequence[Mapping[str, Any]]) -> tuple[str, str]:
     """Resolve a backup reference to a concrete ``(id, host)`` using ``backup list --json``.
 
-    ``ref`` is an id, ``HOST:latest`` or a bare host name (its newest backup). Resolving
-    here, at plan time, binds the plan to one archive even if a newer backup appears before
-    the plan is confirmed.
+    ``ref`` is an exact id or ``HOST:latest`` (a bare host name is refused, like the CLI does).
+    ``:latest`` is the host's last entry in ``index``, which is in the CLI's own order (oldest
+    first). Resolving here, at plan time, binds the plan to one archive even if a newer backup
+    appears before the plan is confirmed.
 
     Raises:
         ToolError: invalid or unknown reference.
@@ -396,9 +440,12 @@ def resolve_backup_ref(ref: str, index: Sequence[Mapping[str, Any]]) -> tuple[st
     for b in index:
         if str(b.get("id")) == ref:
             return ref, str(b.get("host"))
+    if not ref.endswith(":latest"):
+        if any(str(b.get("host")) == ref for b in index):
+            raise ToolError(f"'{ref}' is a host name, not a backup id: did you mean {ref}:latest?")
+        raise ToolError(f"unknown backup '{ref}'. Use list_backups to see the ids.")
     host = ref.removesuffix(":latest")
     mine = [b for b in index if str(b.get("host")) == host]
     if not mine:
         raise ToolError(f"unknown backup '{ref}'. Use list_backups to see the ids.")
-    newest = max(mine, key=lambda b: (str(b.get("created", "")), str(b.get("id", ""))))
-    return str(newest["id"]), host
+    return str(mine[-1]["id"]), host

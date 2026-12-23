@@ -222,6 +222,7 @@ def register_read_tools(server: MCPServer, hp: Hostpilot) -> None:
                 continue
             rec = dict(clean_data(raw))
             rec["targets"] = _tags(rec.get("targets"))
+            rec["ids"] = _tags(rec.get("ids"))
             if restricted and not set(rec["targets"]) <= visible:
                 continue
             records.append(HistoryRecord.model_validate({k: v for k, v in rec.items() if v is not None}))

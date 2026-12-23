@@ -11,6 +11,7 @@ from mcp.server import MCPServer
 from hostpilot_mcp import __version__
 from hostpilot_mcp.cli_runner import CliNotFoundError
 from hostpilot_mcp.config import Settings, SettingsError, parse_settings
+from hostpilot_mcp.icons import ICONS
 from hostpilot_mcp.resources import register_prompts, register_resources
 from hostpilot_mcp.service import Hostpilot
 from hostpilot_mcp.tools_read import register_read_tools
@@ -41,6 +42,7 @@ def build_server(settings: Settings, hp: Hostpilot | None = None) -> MCPServer:
         instructions=INSTRUCTIONS,
         website_url="https://github.com/JoelDin/hostpilot",
         version=__version__,
+        icons=ICONS,
         log_level=None,  # logging is configured by main(), always to stderr
     )
     register_read_tools(server, hp)

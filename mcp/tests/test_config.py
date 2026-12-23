@@ -118,3 +118,15 @@ def test_allowed_hosts() -> None:
     s = parse_settings([], {"HOSTPILOT_MCP_ALLOWED_HOSTS": "a.lan"})
     assert s.allowed_host_list == ["a.lan"]
     assert parse_settings([], {}).allowed_host_list == []
+
+
+def test_confirm_dialog_switch() -> None:
+    """Review 2, M1: --no-confirm-dialog / HOSTPILOT_MCP_CONFIRM_DIALOG=0 for headless clients."""
+    assert parse_settings([], {}).confirm_dialog
+    assert not parse_settings([], {"HOSTPILOT_MCP_CONFIRM_DIALOG": "0"}).confirm_dialog
+    assert not parse_settings(["--no-confirm-dialog"], {}).confirm_dialog
+    assert parse_settings(["--confirm-dialog"], {"HOSTPILOT_MCP_CONFIRM_DIALOG": "0"}).confirm_dialog
+    s = parse_settings(["--allow-write", "--no-confirm-dialog"], {})
+    summary = s.policy_summary()
+    assert summary["confirm_dialog"] is False and "only confirmation" in str(summary["confirmation"])
+    assert "rate_limits_per_minute_per_server_process" in summary

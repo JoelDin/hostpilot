@@ -202,7 +202,8 @@ async def test_visibility_allowlist(make_server: Factory, fake_log: FakeLog) -> 
         r = await c.call_tool("list_backups", {})
         assert [b["host"] for b in r.structured_content["backups"]] == ["web01"]
         r = await c.call_tool("get_history", {})
-        assert r.structured_content["count"] == 0  # both records mention hidden hosts
+        # the first two records mention hidden hosts; only the web01 one is shown
+        assert [x["action"] for x in r.structured_content["records"]] == ["backup-delete"]
     assert not any("db01" in ",".join(a) for a in fake_log.actions())
 
 
@@ -247,6 +248,9 @@ async def test_backups_and_history(ro_client: Client, fake_log: FakeLog) -> None
     r = await ro_client.call_tool("get_history", {"limit": 5})
     recs = r.structured_content["records"]
     assert recs[1]["actor"] == "mcp" and recs[0]["targets"] == ["web01", "db01"]
+    # 1.2.0 audit records name the backups a verify/delete worked on
+    assert recs[2]["action"] == "backup-delete" and recs[2]["ids"] == ["web01_20261130-020000"]
+    assert recs[0]["ids"] == []
 
 
 async def test_sanitization_and_truncation(make_server: Factory, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -345,3 +349,21 @@ async def test_missing_cli_is_actionable(make_server: Factory, tmp_path: Any) ->
     async with Client(server) as c:
         r = await c.call_tool("list_hosts", {})
     assert r.is_error and "HOSTPILOT_BIN" in text_of(r)
+
+
+async def test_server_icon(ro_client: Client) -> None:
+    """Review 2, p1: serverInfo carries an SVG icon (MCP 2025-11-25 Implementation.icons)."""
+    import base64
+
+    info = ro_client.server_info
+    assert info is not None
+    (icon,) = info.icons or []
+    assert icon.mime_type == "image/svg+xml" and icon.src.startswith("data:image/svg+xml;base64,")
+    svg = base64.b64decode(icon.src.split(",", 1)[1]).decode()
+    assert svg.startswith("<svg") and "<script" not in svg and "href" not in svg
+
+
+async def test_list_hosts_has_notice(ro_client: Client) -> None:
+    """Review 2, p8."""
+    r = await ro_client.call_tool("list_hosts", {})
+    assert next(iter(r.structured_content)) == "notice"
