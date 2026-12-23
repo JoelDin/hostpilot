@@ -8,7 +8,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 # hp_src CODE : run CODE in a bash that sourced hostpilot's libraries (HOSTPILOT_SOURCE_ONLY).
 # Sets OUT and RC like hp.
 hp_src() {
-    OUT="$(NO_COLOR=1 HOSTPILOT_SOURCE_ONLY=1 timeout "$CMD_TIMEOUT" bash -c '
+    OUT="$(NO_COLOR=1 HOSTPILOT_SOURCE_ONLY=1 t_timeout "$CMD_TIMEOUT" bash -c '
         source "$1" || exit 99
         shift
         eval "$1"' _ "$HOSTPILOT" "$1" </dev/null 2>&1)"
@@ -21,7 +21,7 @@ fake_backup() {
     mkdir -p "$dir"
     f="$dir/$3.tar.gz"
     printf '%s' "$3" | gzip >"$f"
-    (cd "$dir" && sha256sum "$3.tar.gz" >"$3.tar.gz.sha256")
+    (cd "$dir" && t_sha256 "$3.tar.gz" >"$3.tar.gz.sha256")
     printf 'host=%s\nos=linux\ncreated=2026-12-20T19:48:29+0000\nmethod=tar\nverified=yes\n' "$2" >"$f.meta"
 }
 
@@ -194,6 +194,8 @@ test_ssh_255_gets_a_hint() {
 
 test_unreachable_message_says_refused() {
     require_core
+    [[ "$(t_os)" == windows ]] &&
+        skip "Windows retries SYN on a closed loopback port, so the 1s probe may report a timeout instead"
     use_config "$(make_fixture)"
     hp run -t alpha --yes -- true
     assert_rc 3

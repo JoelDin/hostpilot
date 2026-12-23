@@ -88,7 +88,8 @@ TCP_WHY=''
 tcp_check() {
     local h=$1 e rc
     TCP_WHY=''
-    e=$(timeout "${CFG[SSH_CONNECT_TIMEOUT]}" bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ \
+    # shellcheck disable=SC2016  # $1/$2 are expanded by the child bash
+    e=$(hp_timeout "${CFG[SSH_CONNECT_TIMEOUT]}" "${BASH:-bash}" -c 'exec 3<>"/dev/tcp/$1/$2"' _ \
         "${HOST_ADDR[$h]}" "${HOST_PORT[$h]}" 2>&1 >/dev/null)
     rc=$?
     ((rc == 0)) && return 0
@@ -165,7 +166,7 @@ _ps_quote() {
 
 # UTF-16LE base64 for powershell -EncodedCommand.
 ps_encode() {
-    printf '%s' "$1" | iconv -f UTF-8 -t UTF-16LE | base64 -w0
+    printf '%s' "$1" | iconv -f UTF-8 -t UTF-16LE | hp_base64
 }
 
 # The bootstrap: read the script from stdin as UTF-8, run it as a ScriptBlock with ARGS,

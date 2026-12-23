@@ -18,7 +18,7 @@ Commands:
   monitor  TYPE [-t EXPR]            TYPE: cpu, memory, disk, sysinfo, health
   logs     [-t EXPR] [-n LINES]      recent system logs (--errors: errors only)
   services ACTION [NAME] -t EXPR     list | status | start | stop | restart
-  update   check|apply -t EXPR       pending updates / install them (--reboot)
+  update   check|apply -t EXPR       pending updates / install them (--reboot[-if-required])
   reboot   -t EXPR                   reboot hosts
   shutdown -t EXPR                   power hosts off
   run      -t EXPR -- COMMAND        run a command (bash on Linux, PowerShell on Windows)
@@ -38,11 +38,23 @@ Global options:
   -q, --quiet          for cron: no progress or log lines; per host output is shown
                        only for hosts that failed or were unreachable, followed by the
                        one-line summary (JSON output is unchanged)
-      --json           JSON output (status, monitor, hosts list, backup list)
+      --json           JSON on stdout (every command that acts on hosts, hosts list,
+                       history and the backup subcommands); see JSON OUTPUT below
       --no-color       disable colors (also: NO_COLOR=1)
   -h, --help           help
 
 Exit codes: 0 all ok, 1 a host failed, 2 usage/config error, 3 no host reachable.
+
+JSON OUTPUT (--json): commands that act on hosts print ONE array, one object per host:
+  {"host","address","os","ok","status":"ok|failed|unreachable|would_run","rc",
+   "duration_ms","data":{...}|null,"output","error"}
+  data is set when the remote script has a JSON mode (status, monitor, logs, services
+  list/status, update check, backup create); output is the text otherwise. With
+  --dry-run every host is "would_run" and output says exactly what would run.
+
+Environment: HOSTPILOT_PROGRESS=1 progress lines on stderr even without a terminal,
+  HOSTPILOT_ACTOR / HOSTPILOT_ACTOR_CLIENT recorded in the audit log (actor=, client=),
+  HOSTPILOT_CONFIG_DIR, HOSTPILOT_<SETTING>, NO_COLOR.
 
 Examples:
   hostpilot status
@@ -73,7 +85,7 @@ EOF
             ;;
         hosts) cat <<'EOF'
 Usage:
-  hostpilot hosts [list] [--json]          show the inventory
+  hostpilot hosts [list] [-t EXPR] [--json] show the inventory (only the hosts EXPR selects)
   hostpilot hosts check                    validate hosts.conf and hostpilot.conf
   hostpilot hosts add NAME ADDRESS OS [--user USER] [--port PORT] [--tags a,b]
   hostpilot hosts remove NAME
@@ -119,12 +131,13 @@ Examples:
 EOF
             ;;
         logs) cat <<'EOF'
-Usage: hostpilot logs [-t EXPR] [-n LINES] [--errors]
+Usage: hostpilot logs [-t EXPR] [-n LINES] [--errors] [--json]
 
 Show the most recent system log entries (journal / syslog on Linux, System and
 Application event logs on Windows).
   -n, --lines N   number of entries per host (default: LOG_LINES from hostpilot.conf)
   --errors        only errors and worse
+  --json          per host data: {"source","levels","entries":[{"time","level","unit","message"}]}
 (In this command -n means --lines; use --dry-run for a dry run.)
 Default targets: all hosts.
 
@@ -134,7 +147,7 @@ Examples:
 EOF
             ;;
         services) cat <<'EOF'
-Usage: hostpilot services ACTION [NAME] [-t EXPR]
+Usage: hostpilot services ACTION [NAME] [-t EXPR] [--json]
 
 ACTION:
   list              services and their state
@@ -143,6 +156,8 @@ ACTION:
   stop NAME         stop a service         (asks for confirmation)
   restart NAME      restart a service      (asks for confirmation)
 list/status default to all hosts; start/stop/restart need -t.
+--json data: list {"manager","running","failed","services":[{"name","state","description"}]},
+status {"name","active","enabled","description"}; start/stop/restart report text.
 On Linux, non-root users need passwordless sudo for start/stop/restart.
 
 Examples:
@@ -152,23 +167,30 @@ Examples:
 EOF
             ;;
         update) cat <<'EOF'
-Usage: hostpilot update check|apply -t EXPR [--reboot]
+Usage: hostpilot update check|apply -t EXPR [--reboot | --reboot-if-required] [--json]
 
   check     list pending updates, changes nothing (default targets: all)
   apply     install all pending updates non-interactively (needs -t, asks to confirm)
   --reboot  with apply: reboot each host after a successful update
+  --reboot-if-required
+            with apply: reboot only the hosts whose update reports that a reboot is
+            required (the "Reboot required: yes" line); the others keep running
+            --json elements of apply get "reboot_required" (true/false/null) and "rebooted"
+  --json    check: per host data {"manager","pending","security","reboot_required",
+            "packages":[{"name","current","available","security"}]}
 Linux: apt, dnf, yum, zypper and pacman are supported. Windows: PSWindowsUpdate if
 installed, otherwise the built-in Windows Update Agent API. Hosts never reboot unless
---reboot is given.
+--reboot or --reboot-if-required is given.
 
 Examples:
   hostpilot update check
   hostpilot update apply -t tag:staging --yes
   hostpilot update apply -t web01 --reboot
+  hostpilot update apply -t tag:prod --reboot-if-required --yes
 EOF
             ;;
         reboot | shutdown) cat <<EOF
-Usage: hostpilot ${1} -t EXPR [--yes]
+Usage: hostpilot ${1} -t EXPR [--yes] [--json]
 
 ${1^} the selected hosts. Always asks for confirmation unless --yes is given; refuses
 to run without a terminal unless --yes is given. Use --dry-run to preview.
@@ -179,8 +201,8 @@ Examples:
 EOF
             ;;
         run) cat <<'EOF'
-Usage: hostpilot run -t EXPR [--sudo] -- 'SCRIPT'
-       hostpilot run -t EXPR [--sudo] -- PROGRAM ARG...
+Usage: hostpilot run -t EXPR [--sudo] [--json] -- 'SCRIPT'
+       hostpilot run -t EXPR [--sudo] [--json] -- PROGRAM ARG...
 
 Run a command on each selected host and show the output per host.
 Linux hosts run it with bash as the SSH user (--sudo: as root through 'sudo -n').
@@ -201,11 +223,12 @@ EOF
         backup) cat <<'EOF'
 Usage:
   hostpilot backup create  -t EXPR [--paths "P1 P2"]   back up hosts (into DATA_DIR/backups)
-  hostpilot backup list    [-t EXPR] [--json]          list local backups
+  hostpilot backup list    [-t EXPR]                   list local backups
   hostpilot backup verify  [ID...]                     check SHA-256 + gzip integrity
   hostpilot backup restore ID [--target HOST] [--to DIR]
   hostpilot backup delete  ID...
   hostpilot backup prune   [-t EXPR] [--keep N]        keep only the newest N per host
+Every subcommand accepts --json (restore prints one object, the others an array).
 
 ID is a backup id from 'backup list' (web01_20260120-151000), a file path, or
 HOST:latest (a bare host name also means its newest backup, except for delete). Linux backups stream a tar.gz over SSH (from an LVM snapshot when
@@ -224,11 +247,14 @@ Examples:
 EOF
             ;;
         history | logs-local) cat <<'EOF'
-Usage: hostpilot history [-n N] [--raw]
+Usage: hostpilot history [-n N] [--raw] [--json]
 
 Show the last N (default 20) entries of the audit log as a table: when, who, what,
-on which hosts, the result and the exit code.
+on which hosts, the result and the exit code. Actions run with HOSTPILOT_ACTOR set
+(e.g. by the MCP server) show an ACTOR column.
   --raw   print the audit lines unchanged (for grep / scripts), with the run log path
+  --json  array of {"time","user","actor","client","action","targets":[],"result",
+          "ok","failed","unreachable","rc","log"}
 EOF
             ;;
         version) printf 'Usage: hostpilot version\n' ;;
@@ -284,11 +310,17 @@ cli_deps_remote() {
     for h in "${TARGETS[@]}"; do
         [[ ${HOST_OS[$h]} == windows ]] && need_win=1
     done
-    hp_require_deps ssh timeout || exit 1
+    hp_require_deps ssh || exit 1
     if ((need_win)); then
         hp_require_deps iconv base64 || exit 1
         if [[ -n $HP_WIN_PASSWORD ]]; then hp_require_deps sshpass || exit 1; fi
     fi
+}
+
+# Local tools for backups: gzip and a SHA-256 tool (sha256sum, shasum or openssl).
+cli_deps_backup() {
+    hp_require_deps gzip || exit 1
+    hp_have_sha256 || { hp_require_deps sha256; exit 1; }
 }
 
 # Reject options that make no sense for the command.
@@ -301,12 +333,15 @@ cli_check_opts() {
     done
 }
 
+# cli_hosts_list [HOST...]  (default: the whole inventory)
 cli_hosts_list() {
     local h
+    local -a names=("${HOST_NAMES[@]}")
+    (($#)) && names=("$@")
     if [[ $HP_JSON -eq 1 ]]; then
         local first=1
         printf '['
-        for h in "${HOST_NAMES[@]}"; do
+        for h in "${names[@]}"; do
             ((first)) || printf ','
             first=0
             printf '{"name":%s,"address":%s,"os":%s,"user":%s,"port":%d,"tags":%s}' \
@@ -321,10 +356,10 @@ cli_hosts_list() {
         return 0
     fi
     local wu=4
-    _name_addr_widths "${HOST_NAMES[@]}"
-    for h in "${HOST_NAMES[@]}"; do ((${#HOST_USER[$h]} > wu)) && wu=${#HOST_USER[$h]}; done
+    _name_addr_widths "${names[@]}"
+    for h in "${names[@]}"; do ((${#HOST_USER[$h]} > wu)) && wu=${#HOST_USER[$h]}; done
     printf '%-*s  %-*s  %-8s %-*s  %-6s %s\n' "$_W_NAME" NAME "$_W_ADDR" ADDRESS OS "$wu" USER PORT TAGS
-    for h in "${HOST_NAMES[@]}"; do
+    for h in "${names[@]}"; do
         printf '%-*s  %-*s  %-8s %-*s  %-6s %s\n' "$_W_NAME" "$h" "$_W_ADDR" "${HOST_ADDR[$h]}" "${HOST_OS[$h]}" \
             "$wu" "${HOST_USER[$h]}" "${HOST_PORT[$h]}" "${HOST_TAGS[$h]:--}"
     done
@@ -404,7 +439,10 @@ cli_main() {
             --deep) O_DEEP=1; O_USED+=(--deep) ;;
             --json) HP_JSON=1; O_USED+=(--json) ;;
             --errors) O_ERRORS=1; O_USED+=(--errors) ;;
-            --reboot) O_REBOOT=1; O_USED+=(--reboot) ;;
+            --reboot) [[ $O_REBOOT -eq 2 ]] && _cli_usage "use --reboot or --reboot-if-required, not both" "$cmd"
+                O_REBOOT=1; O_USED+=(--reboot) ;;
+            --reboot-if-required) [[ $O_REBOOT -eq 1 ]] && _cli_usage "use --reboot or --reboot-if-required, not both" "$cmd"
+                O_REBOOT=2; O_USED+=(--reboot-if-required) ;;
             --sudo) O_SUDO=1; O_USED+=(--sudo) ;;
             --paths) _need_val "$@"; O_PATHS=$2; O_USED+=(--paths); shift ;;
             --keep) _need_val "$@"; O_KEEP=$2; O_USED+=(--keep); shift ;;
@@ -459,7 +497,7 @@ cli_main() {
             config_init
             return ;;
         history | logs-local)
-            cli_check_opts history '--lines --raw'
+            cli_check_opts history '--lines --raw --json'
             config_load || exit 2
             [[ -z $O_LINES ]] && O_LINES=20
             hp_is_int "$O_LINES" || _cli_usage "-n needs a number" history
@@ -469,9 +507,14 @@ cli_main() {
             sub=${pos[0]:-list}
             case $sub in
                 list)
-                    cli_check_opts hosts '--json'
+                    cli_check_opts hosts '--json -t'
                     cli_load
-                    cli_hosts_list ;;
+                    if [[ -n $O_TARGETS ]]; then
+                        resolve_targets "$O_TARGETS" || exit 2
+                        cli_hosts_list "${TARGETS[@]}"
+                    else
+                        cli_hosts_list
+                    fi ;;
                 check)
                     cli_check_opts hosts ''
                     cli_hosts_check ;;
@@ -506,7 +549,6 @@ cli_main() {
             cli_load
             cli_targets 1 status
             ((O_DEEP)) && cli_deps_remote
-            hp_require_deps timeout || exit 1
             action_status "$O_DEEP" "${TARGETS[@]}"
             return ;;
         monitor)
@@ -523,7 +565,7 @@ cli_main() {
             action_monitor "${pos[0]}" "${TARGETS[@]}"
             return ;;
         logs)
-            cli_check_opts logs '-t --lines --errors'
+            cli_check_opts logs '-t --lines --errors --json'
             ((${#pos[@]} == 0)) || _cli_usage "unexpected argument '${pos[0]}'" logs
             cli_load
             [[ -z $O_LINES ]] && O_LINES=${CFG[LOG_LINES]}
@@ -532,7 +574,7 @@ cli_main() {
             action_logs "$O_LINES" "$O_ERRORS" "${TARGETS[@]}"
             return ;;
         services)
-            cli_check_opts services '-t'
+            cli_check_opts services '-t --json'
             sub=${pos[0]:-}
             case $sub in
                 list) ((${#pos[@]} == 1)) || _cli_usage "usage: hostpilot services list [-t EXPR]" services ;;
@@ -550,10 +592,10 @@ cli_main() {
             fi
             return ;;
         update)
-            cli_check_opts update '-t --reboot'
+            cli_check_opts update '-t --reboot --reboot-if-required --json'
             sub=${pos[0]:-}
             [[ ($sub == check || $sub == apply) && ${#pos[@]} -eq 1 ]] || _cli_usage "usage: hostpilot update check|apply -t EXPR [--reboot]" update
-            [[ $sub == check && $O_REBOOT -eq 1 ]] && _cli_usage "--reboot only makes sense with 'update apply'" update
+            [[ $sub == check && $O_REBOOT -ne 0 ]] && _cli_usage "--reboot / --reboot-if-required only make sense with 'update apply'" update
             cli_load
             if [[ $sub == check ]]; then cli_targets 1 update; else cli_targets 0 update; fi
             cli_deps_remote
@@ -561,7 +603,7 @@ cli_main() {
             return ;;
         reboot | shutdown | poweroff)
             [[ $cmd == poweroff ]] && cmd=shutdown
-            cli_check_opts "$cmd" '-t'
+            cli_check_opts "$cmd" '-t --json'
             ((${#pos[@]} == 0)) || _cli_usage "unexpected argument '${pos[0]}'" "$cmd"
             cli_load
             cli_targets 0 "$cmd"
@@ -569,7 +611,7 @@ cli_main() {
             action_power "$cmd" "${TARGETS[@]}"
             return ;;
         run)
-            cli_check_opts run '-t --sudo'
+            cli_check_opts run '-t --sudo --json'
             ((${#pos[@]} > 0)) || _cli_usage "usage: hostpilot run -t EXPR -- COMMAND" run
             cli_load
             cli_targets 0 run
@@ -585,12 +627,12 @@ cli_main() {
             sub=${pos[0]:-}
             case $sub in
                 create)
-                    cli_check_opts backup '-t --paths'
+                    cli_check_opts backup '-t --paths --json'
                     ((${#pos[@]} == 1)) || _cli_usage "usage: hostpilot backup create -t EXPR [--paths \"P1 P2\"]" backup
                     cli_load
                     cli_targets 0 backup
                     cli_deps_remote
-                    hp_require_deps gzip sha256sum || exit 1
+                    cli_deps_backup
                     BK_PATHS_OVERRIDE=$O_PATHS
                     backup_create "${TARGETS[@]}" ;;
                 list | ls)
@@ -603,15 +645,16 @@ cli_main() {
                         backup_list
                     fi ;;
                 verify)
-                    cli_check_opts backup ''
+                    cli_check_opts backup '--json'
                     config_load || exit 2
-                    hp_require_deps gzip sha256sum || exit 1
+                    cli_deps_backup
                     backup_verify "${pos[@]:1}" ;;
                 restore)
-                    cli_check_opts backup '--target --to'
+                    cli_check_opts backup '--target --to --json'
                     ((${#pos[@]} == 2)) || _cli_usage "usage: hostpilot backup restore ID [--target HOST] [--to DIR]" backup
                     cli_load
-                    hp_require_deps gzip sha256sum ssh || exit 1
+                    cli_deps_backup
+                    hp_require_deps ssh || exit 1
                     if [[ -n $O_RTARGET ]]; then
                         resolve_targets "$O_RTARGET" || exit 2
                         ((${#TARGETS[@]} == 1)) || _cli_usage "restore goes to exactly one host (--target HOST)" backup
@@ -621,12 +664,12 @@ cli_main() {
                     [[ -n $O_RTARGET ]] && cli_deps_remote
                     backup_restore "${pos[1]}" "$O_RTARGET" "$O_TO" ;;
                 delete | rm)
-                    cli_check_opts backup ''
+                    cli_check_opts backup '--json'
                     ((${#pos[@]} >= 2)) || _cli_usage "usage: hostpilot backup delete ID..." backup
                     config_load || exit 2
                     backup_delete "${pos[@]:1}" ;;
                 prune)
-                    cli_check_opts backup '-t --keep'
+                    cli_check_opts backup '-t --keep --json'
                     ((${#pos[@]} == 1)) || _cli_usage "usage: hostpilot backup prune [-t EXPR] [--keep N]" backup
                     cli_load
                     if [[ -n $O_KEEP ]] && { ! hp_is_int "$O_KEEP" || ((O_KEEP < 1)); }; then

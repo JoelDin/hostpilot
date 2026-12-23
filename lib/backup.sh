@@ -2,7 +2,7 @@
 # hostpilot - backups: create / list / verify / restore / delete / prune.
 #
 # Store: $DATA_DIR/backups/<host>/<host>_<YYYYmmdd-HHMMSS>.tar.gz
-#        + .tar.gz.sha256 (sha256sum format) + .tar.gz.meta (KEY=VALUE)
+#        + .tar.gz.sha256 (sha256sum format: "<hex>  <file>") + .tar.gz.meta (KEY=VALUE)
 # A backup is referenced by its id (<host>_<YYYYmmdd-HHMMSS>), by a path, or as
 # <host>:latest / <host> for the newest backup of that host.
 
@@ -87,7 +87,7 @@ backup_resolve() {
     local ref=$1 strict=${2:-0} root f host
     root=$(backup_root)
     if [[ -f $ref && $ref == *.tar.gz ]]; then
-        printf '%s' "$(readlink -f -- "$ref")"
+        hp_realpath "$ref"
         return 0
     fi
     ref=${ref%.tar.gz}
@@ -111,13 +111,20 @@ backup_resolve() {
 
 # Integrity check: sha256 sidecar + gzip -t. Prints a reason on failure.
 backup_check_file() {
-    local f=$1 dir base
-    dir=${f%/*} base=${f##*/}
+    local f=$1 base
+    base=${f##*/}
     if [[ ! -f $f.sha256 ]]; then
         printf 'missing checksum file %s.sha256\n' "$base"
         return 1
     fi
-    if ! (cd "$dir" && sha256sum --status -c -- "$base.sha256") 2>/dev/null; then
+    local want='' got
+    read -r want _ <"$f.sha256" 2>/dev/null
+    want=${want#\\}
+    if ! got=$(hp_sha256 "$f"); then
+        printf 'cannot compute SHA-256 (no sha256sum, shasum or openssl found)\n'
+        return 1
+    fi
+    if [[ ${want,,} != "$got" ]]; then
         printf 'SHA-256 mismatch (file corrupted or modified)\n'
         return 1
     fi
@@ -129,11 +136,11 @@ backup_check_file() {
 }
 
 _backup_write_sidecars() {
-    local f=$1 h=$2 method=$3 paths=$4 dir base size sum
-    dir=${f%/*} base=${f##*/}
-    (cd "$dir" && sha256sum -- "$base" >"$base.sha256") || return 1
-    sum=$(cut -d' ' -f1 <"$f.sha256")
-    size=$(stat -c %s -- "$f")
+    local f=$1 h=$2 method=$3 paths=$4 base size sum
+    base=${f##*/}
+    sum=$(hp_sha256 "$f") && [[ -n $sum ]] || return 1
+    printf '%s  %s\n' "$sum" "$base" >"$f.sha256" || return 1
+    size=$(hp_file_size "$f")
     {
         printf 'host=%s\n' "$h"
         printf 'address=%s\n' "${HOST_ADDR[$h]}"
@@ -283,9 +290,33 @@ _ph_backup_create() {
     mv -f -- "$part" "$file" || return 1
     _backup_write_sidecars "$file" "$h" "${method:-tar}" "$paths" || { printf 'cannot write checksum/meta files\n'; return 1; }
     printf 'Backup saved: %s (%s, method %s, sha256 verified)\n' "$file" \
-        "$(hp_human_size "$(stat -c %s -- "$file")")" "${method:-tar}"
-    _backup_retention "$h" "${CFG[BACKUP_RETENTION]}"
+        "$(hp_human_size "$(hp_file_size "$file")")" "${method:-tar}"
+    local ret
+    ret=$(_backup_retention "$h" "${CFG[BACKUP_RETENTION]}")
+    [[ -n $ret ]] && printf '%s\n' "$ret"
+    [[ $HP_JSON -eq 1 ]] && _backup_create_json "$h" "$file" "${method:-tar}" "$paths" "$ret"
     return 0
+}
+
+# Last line of a backup create job in JSON mode (becomes the host's "data"):
+#   {"id":..,"host":..,"path":..,"size":N,"sha256":..,"method":..,"paths":..,
+#    "retention_removed":[ids],"messages":[the text lines printed before]}
+# _backup_create_json HOST FILE METHOD PATHS RETENTION_OUTPUT
+_backup_create_json() {
+    local h=$1 f=$2 method=$3 paths=$4 ret=$5 line removed='' messages=''
+    while IFS= read -r line; do
+        [[ -n $line ]] && removed+="${removed:+,}$(hp_json_str "${line##* }")"
+    done < <([[ -n $ret ]] && printf '%s\n' "$ret")
+    if [[ -n $RUN_DIR && -f $RUN_DIR/$h.out ]]; then
+        while IFS= read -r line; do
+            line=${line%$'\r'}
+            [[ -n $line ]] && messages+="${messages:+,}$(hp_json_str "$line")"
+        done <"$RUN_DIR/$h.out"
+    fi
+    printf '{"id":%s,"host":%s,"path":%s,"size":%s,"sha256":%s,"method":%s,"paths":%s,"retention_removed":[%s],"messages":[%s]}\n' \
+        "$(hp_json_str "$(backup_id "$f")")" "$(hp_json_str "$h")" "$(hp_json_str "$f")" "$(hp_file_size "$f")" \
+        "$(hp_json_str "$(backup_meta_get "$f" sha256)")" "$(hp_json_str "$method")" "$(hp_json_str "$paths")" \
+        "$removed" "$messages"
 }
 
 # backup_create HOST...
@@ -308,7 +339,7 @@ backup_list() {
             printf '{"id":%s,"host":%s,"path":%s,"os":%s,"created":%s,"size":%s,"method":%s,"verified":%s}' \
                 "$(hp_json_str "$(backup_id "$f")")" "$(hp_json_str "$(backup_host "$f")")" "$(hp_json_str "$f")" \
                 "$(hp_json_str "$(backup_meta_get "$f" os)")" "$(hp_json_str "$(backup_meta_get "$f" created)")" \
-                "$(stat -c %s -- "$f")" "$(hp_json_str "$(backup_meta_get "$f" method)")" \
+                "$(hp_file_size "$f")" "$(hp_json_str "$(backup_meta_get "$f" method)")" \
                 "$(hp_json_str "$(backup_meta_get "$f" verified)")"
         done
         printf ']\n'
@@ -325,7 +356,7 @@ backup_list() {
         created=$(backup_meta_get "$f" created) || created=''
         created=${created%[+-][0-9][0-9][0-9][0-9]}
         created=${created/T/ }
-        size=$(hp_human_size "$(stat -c %s -- "$f")")
+        size=$(hp_human_size "$(hp_file_size "$f")")
         method=$(backup_meta_get "$f" method) || method='?'
         verified=$(backup_meta_get "$f" verified) || verified='?'
         [[ -f $f.sha256 ]] || verified='no-sum'
@@ -359,24 +390,33 @@ backup_verify() {
         mapfile -t files < <(backup_files)
     fi
     if ((${#files[@]} == 0)); then
-        msg "No backups to verify."
+        if [[ $HP_JSON -eq 1 ]]; then printf '[]\n'; else msg "No backups to verify."; fi
         return 0
     fi
     log_begin backup-verify "-" "$*"
+    # JSON: [{"id":..,"host":..,"path":..,"ok":bool,"status":"ok|failed","error":".."}]
+    local json='' ok
     for f in "${files[@]}"; do
         n=$((n + 1))
         if reason=$(backup_check_file "$f"); then
-            [[ $QUIET -eq 1 ]] || printf '%sOK%s      %s\n' "$C_GREEN" "$C_RESET" "$(backup_id "$f")"
+            ok=true reason=''
+            [[ $QUIET -eq 1 || $HP_JSON -eq 1 ]] || printf '%sOK%s      %s\n' "$C_GREEN" "$C_RESET" "$(backup_id "$f")"
             printf 'OK      %s\n' "$f" | log_write
             [[ $DRY_RUN -eq 1 ]] || { backup_meta_set "$f" verified yes; backup_meta_set "$f" verified_at "$(hp_iso_now)"; }
         else
+            ok=false reason=${reason%$'\n'}
             bad=$((bad + 1))
-            printf '%sFAILED%s  %s: %s\n' "$C_RED" "$C_RESET" "$(backup_id "$f")" "$reason"
+            [[ $HP_JSON -eq 1 ]] || printf '%sFAILED%s  %s: %s\n' "$C_RED" "$C_RESET" "$(backup_id "$f")" "$reason"
             printf 'FAILED  %s: %s\n' "$f" "$reason" | log_write
             [[ $DRY_RUN -eq 1 ]] || backup_meta_set "$f" verified FAILED
         fi
+        json+="${json:+,}{\"id\":$(hp_json_str "$(backup_id "$f")"),\"host\":$(hp_json_str "$(backup_host "$f")"),\"path\":$(hp_json_str "$f"),\"ok\":$ok,\"status\":\"$( [[ $ok == true ]] && echo ok || echo failed)\",\"error\":$(hp_json_str "$reason")}"
     done
-    printf '\n%d checked, %d ok, %d failed\n' "$n" "$((n - bad))" "$bad"
+    if [[ $HP_JSON -eq 1 ]]; then
+        printf '[%s]\n' "$json"
+    else
+        printf '\n%d checked, %d ok, %d failed\n' "$n" "$((n - bad))" "$bad"
+    fi
     log_end "$((n - bad))ok/${bad}failed/0unreachable" "$((bad > 0))"
     ((bad == 0))
 }
@@ -462,9 +502,14 @@ backup_restore() {
     fi
     if ! reason=$(backup_check_file "$f"); then
         err "backup integrity check failed: $reason"
+        if [[ $HP_JSON -eq 1 ]]; then
+            printf '{"id":%s,"target":%s,"destination":%s,"ok":false,"status":"failed","rc":1,"output":"","error":%s}\n' \
+                "$(hp_json_str "$(backup_id "$f")")" "$(hp_json_str "$target")" "$(hp_json_str "$dest")" \
+                "$(hp_json_str "backup integrity check failed: ${reason%$'\n'}")"
+        fi
         return 1
     fi
-    msg "Backup:      $(backup_id "$f") (from $src, $(hp_human_size "$(stat -c %s -- "$f")"))"
+    msg "Backup:      $(backup_id "$f") (from $src, $(hp_human_size "$(hp_file_size "$f")"))"
     msg "Target:      $target (${HOST_ADDR[$target]}, ${HOST_OS[$target]})"
     msg "Destination: $dest"
     local root_dest=0
@@ -482,7 +527,20 @@ backup_restore() {
         if ((crc != 0)); then msg "Aborted, nothing was done."; return $((crc == 2 ? 2 : 1)); fi
     fi
     BK_RESTORE_FILE=$f BK_RESTORE_DEST=$dest
+    ENGINE_JSON_FN=_backup_restore_json
     engine_run backup-restore "Restore" 0 _ph_backup_restore "$target"
+}
+
+# JSON for restore: ONE object, the per-host element (see runner_json) with the backup id,
+# target and destination first:
+#   {"id":..,"target":..,"destination":..,"host":..,"address":..,"os":..,"ok":bool,
+#    "status":"ok|failed|unreachable|would_run","rc":N,"duration_ms":N,"data":null,
+#    "output":"..","error":".."}
+_backup_restore_json() {
+    local h=${RUN_HOSTS[0]} elem
+    elem=$(runner_json_host "$h")
+    printf '{"id":%s,"target":%s,"destination":%s,%s\n' "$(hp_json_str "$(backup_id "$BK_RESTORE_FILE")")" \
+        "$(hp_json_str "$h")" "$(hp_json_str "$BK_RESTORE_DEST")" "${elem#\{}"
 }
 
 # ------------------------------------------------------------------ delete / prune
@@ -502,17 +560,25 @@ backup_delete() {
     crc=$?
     if ((crc != 0)); then msg "Aborted, nothing was deleted."; return $((crc == 2 ? 2 : 1)); fi
     log_begin backup-delete "-" "$*"
+    # JSON: [{"id":..,"host":..,"path":..,"ok":bool,"status":"deleted|would_run|failed","error":".."}]
+    local json='' st e rc=0
     for f in "${files[@]}"; do
+        st=deleted e=''
         if [[ $DRY_RUN -eq 1 ]]; then
-            printf '[dry-run] would delete %s\n' "$f"
-        else
-            _backup_remove "$f"
-            printf 'Deleted %s\n' "$(backup_id "$f")"
+            st=would_run
+            [[ $HP_JSON -eq 1 ]] || printf '[dry-run] would delete %s\n' "$f"
+        elif _backup_remove "$f"; then
+            [[ $HP_JSON -eq 1 ]] || printf 'Deleted %s\n' "$(backup_id "$f")"
             printf 'Deleted %s\n' "$f" | log_write
+        else
+            st=failed e="cannot delete $f" rc=1
+            err "$e"
         fi
+        json+="${json:+,}{\"id\":$(hp_json_str "$(backup_id "$f")"),\"host\":$(hp_json_str "$(backup_host "$f")"),\"path\":$(hp_json_str "$f"),\"ok\":$( [[ $st == failed ]] && echo false || echo true),\"status\":\"$st\",\"error\":$(hp_json_str "$e")}"
     done
-    log_end "${#files[@]}deleted" 0
-    return 0
+    [[ $HP_JSON -eq 1 ]] && printf '[%s]\n' "$json"
+    log_end "${#files[@]}deleted" "$rc"
+    return "$rc"
 }
 
 # backup_prune [HOST...]   keep BK_KEEP_OVERRIDE or BACKUP_RETENTION newest per host
@@ -525,7 +591,13 @@ backup_prune() {
     fi
     root=$(backup_root)
     if ((${#hosts[@]} == 0)) && [[ -d $root ]]; then
-        mapfile -t hosts < <(find "$root" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | LC_ALL=C sort)
+        local d
+        for d in "$root"/*/; do
+            [[ -d $d ]] || continue
+            d=${d%/}
+            hosts+=("${d##*/}")
+        done
+        ((${#hosts[@]})) && mapfile -t hosts < <(printf '%s\n' "${hosts[@]}" | LC_ALL=C sort)
     fi
     # only hosts that have more backups than we keep
     local -a todo=()
@@ -536,6 +608,7 @@ backup_prune() {
     done
     if ((${#todo[@]} == 0)); then
         msg "No backups to prune (nothing beyond the newest $keep per host)."
+        [[ $HP_JSON -eq 1 ]] && printf '[]\n'
         return 0
     fi
     hosts=("${todo[@]}")
@@ -545,10 +618,21 @@ backup_prune() {
         if ((crc != 0)); then msg "Aborted, nothing was deleted."; return $((crc == 2 ? 2 : 1)); fi
     fi
     log_begin backup-prune "$(hp_join , "${hosts[@]}")" "keep=$keep"
+    # JSON: [{"host":..,"keep":N,"removed":[ids],"ok":true,"status":"ok|would_run"}]
+    local json='' line removed
     for h in "${hosts[@]}"; do
         out=$(_backup_retention "$h" "$keep")
-        [[ -n $out ]] && { printf '%s\n' "$out"; printf '%s\n' "$out" | log_write; }
+        if [[ -n $out ]]; then
+            [[ $HP_JSON -eq 1 ]] || printf '%s\n' "$out"
+            printf '%s\n' "$out" | log_write
+        fi
+        removed=''
+        while IFS= read -r line; do
+            [[ -n $line ]] && removed+="${removed:+,}$(hp_json_str "${line##* }")"
+        done <<<"$out"
+        json+="${json:+,}{\"host\":$(hp_json_str "$h"),\"keep\":$keep,\"removed\":[$removed],\"ok\":true,\"status\":\"$( [[ $DRY_RUN -eq 1 ]] && echo would_run || echo ok)\"}"
     done
+    [[ $HP_JSON -eq 1 ]] && printf '[%s]\n' "$json"
     log_end "pruned" 0
     if [[ $DRY_RUN -eq 1 ]]; then
         msg "[dry-run] nothing was deleted (would keep $keep per host)."

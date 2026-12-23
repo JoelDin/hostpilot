@@ -490,7 +490,7 @@ _tui_backup_items() {
         TUI_BK_FILES[$id]=$f
         created=$(backup_meta_get "$f" created) || created=''
         printf '%s\n%s\n' "$id" "$(printf '%-8s %8s  %s' "$(backup_meta_get "$f" os)" \
-            "$(hp_human_size "$(stat -c %s -- "$f")")" "${created/T/ }")"
+            "$(hp_human_size "$(hp_file_size "$f")")" "${created/T/ }")"
     done < <(backup_files)
 }
 
@@ -757,7 +757,7 @@ tui_main() {
         err "the interactive menu needs a terminal; use the CLI instead (hostpilot --help)"
         return 1
     fi
-    hp_require_deps ssh timeout || return 1
+    hp_require_deps ssh || return 1
     hp_color_init 1   # reports end up in text boxes: no ANSI colors
     hp_mktemp_dir TUI_TMP || return 1
     trap tui_cleanup EXIT

@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # hostpilot remote agent - package updates (Linux)
 #
-# Usage:   bash -s -- check|apply < update.sh
+# Usage:   bash -s -- check [--json] | apply < update.sh
 #   check  refresh package metadata (when root) and list pending updates; installs nothing
+#          --json: one JSON object on one line:
+#          {"manager":"apt","pending":N,"security":N,"security_known":true,"held_back":N,
+#           "reboot_required":false,"reboot_reason":"","warnings":[".."],
+#           "packages":[{"name":"openssl","current":"3.0.2-0ubuntu1.1","available":"3.0.2-0ubuntu1.2","security":true}]}
+#          (security counts are only known for apt and dnf/yum; current is "" when unknown)
 #   apply  non-interactive upgrade of all packages (requires root); never reboots
 # Supported package managers: apt (Debian/Ubuntu), dnf / yum (RHEL, Rocky, Alma, Fedora),
 # zypper (SUSE), pacman (Arch). Always reports whether a reboot is required.
@@ -11,11 +16,27 @@ set -u
 export LC_ALL=C
 
 MODE=${1:-}
+JSON=0
 case "$MODE" in
     check|apply) ;;
-    -h|--help) echo "usage: update.sh check|apply"; exit 0 ;;
+    -h|--help) echo "usage: update.sh check [--json] | apply"; exit 0 ;;
     *) echo "update.sh: expected 'check' or 'apply', got '${MODE}'" >&2; exit 1 ;;
 esac
+if [ "${2:-}" = --json ]; then
+    [ "$MODE" = check ] || { echo "update.sh: --json is only supported with 'check'" >&2; exit 1; }
+    JSON=1
+elif [ -n "${2:-}" ]; then
+    echo "update.sh: unknown argument: $2" >&2
+    exit 1
+fi
+
+json_str() {
+    local s=$1
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//[[:cntrl:]]/ }
+    printf '"%s"' "$s"
+}
 
 kv() { printf '%-17s %s\n' "$1:" "$2"; }
 warn() { echo "WARNING: $*" >&2; }
@@ -210,10 +231,29 @@ if [ "$MODE" = check ]; then
         pacman)  check_pacman ;;
     esac || { echo "update.sh: failed to query pending updates with $PM_LABEL" >&2; exit 1; }
 
-    [ -n "$REFRESH_NOTE" ] && warn "$REFRESH_NOTE"
     count=0
     [ -n "$PENDING" ] && count=$(printf '%s\n' "$PENDING" | grep -c .)
     sec=$(printf '%s\n' "$PENDING" | grep -c ' security$')
+
+    if [ "$JSON" -eq 1 ]; then
+        detect_reboot_required
+        pk=""
+        while read -r name cur nw flag; do
+            [ -n "$name" ] || continue
+            [ "$cur" = - ] && cur=""
+            if [ "$flag" = security ]; then flag=true; else flag=false; fi
+            pk+="${pk:+,}{\"name\":$(json_str "$name"),\"current\":$(json_str "$cur"),\"available\":$(json_str "$nw"),\"security\":$flag}"
+        done <<< "$PENDING"
+        case "$PM" in apt-get|dnf|yum) sk=true ;; *) sk=false ;; esac
+        [ "$REBOOT" = yes ] && rb=true || rb=false
+        wl=""
+        [ -n "$REFRESH_NOTE" ] && wl=$(json_str "$REFRESH_NOTE")
+        printf '{"manager":%s,"pending":%d,"security":%d,"security_known":%s,"held_back":%d,"reboot_required":%s,"reboot_reason":%s,"warnings":[%s],"packages":[%s]}\n' \
+            "$(json_str "$PM_LABEL")" "$count" "$sec" "$sk" "${HELD:-0}" "$rb" "$(json_str "$REBOOT_REASON")" "$wl" "$pk"
+        exit 0
+    fi
+
+    [ -n "$REFRESH_NOTE" ] && warn "$REFRESH_NOTE"
 
     kv "Package manager" "$PM_LABEL"
     kv "Pending updates" "$count"

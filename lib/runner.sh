@@ -15,6 +15,9 @@ RUN_HOSTS=()
 RUN_NO_PROBE=${RUN_NO_PROBE:-0}
 RUN_SPLIT_STDERR=${RUN_SPLIT_STDERR:-0}
 RUN_LIVE=${RUN_LIVE:-1}      # 0: no live per-host lines (e.g. the quick status table)
+RUN_JSON_EXPECT=${RUN_JSON_EXPECT:-0}  # 1: the per-host function must print a JSON object
+                                       #    (a host without one is reported as failed)
+RUN_JSON_REBOOT=${RUN_JSON_REBOOT:-0}  # 1: add "reboot_required" / "rebooted" (update apply)
 RUN_OK=0 RUN_FAILED=0 RUN_UNREACH=0
 declare -A RUN_STATE=() RUN_RC=() _RUN_SHOWN=()
 _RUN_DONE=0
@@ -30,16 +33,31 @@ _runner_progress() {
     return 0
 }
 
-# Live progress on the terminal: one line per finished host on stderr, e.g.
-#   [2/5] web01 OK (3.2s)
-# Only when stderr is a terminal (HOSTPILOT_PROGRESS=1 forces it, =0 disables it), never in
-# the TUI (it has its own gauge) and never with --quiet.
+# Live progress: one line per finished host on stderr.
+#
+# FORMAT (stable: the MCP server parses it, keep it in sync with mcp/.../cli_runner.py):
+#   "  [I/N] HOST STATUS (S.Ds)"      two leading spaces, then e.g.
+#   "  [2/5] web01 OK (3.2s)"
+#   "  [3/5] db01 FAILED (exit 1) (0.4s)"
+#   "  [4/5] win01 FAILED (ssh error 255) (5.0s)"
+#   "  [5/5] old01 UNREACHABLE (1.0s)"
+#   "  [1/1] web01 DRY-RUN (0.0s)"
+# I = hosts finished so far, N = hosts in the run, HOST = inventory name (no spaces),
+# STATUS = OK | DRY-RUN | UNREACHABLE | FAILED (exit RC) | FAILED (ssh error 255),
+# duration in seconds with one decimal. A regex that matches every line:
+#   ^  \[(\d+)/(\d+)\] (\S+) (.+) \((\d+)\.(\d)s\)$
+# Colors only when stdout is a terminal (never under NO_COLOR or when piped).
+#
+# When: stderr is a terminal and the run has more than one host (HOSTPILOT_PROGRESS=auto),
+# always with HOSTPILOT_PROGRESS=1 (also without a terminal, for one host, and for the quick
+# 'status' table), never with HOSTPILOT_PROGRESS=0, never in the TUI (it has its own gauge)
+# and never with --quiet.
 _runner_live_on() {
-    [[ $RUN_LIVE -eq 1 && $QUIET -ne 1 && -z ${HP_PROGRESS_FD:-} ]] || return 1
+    [[ $QUIET -ne 1 && -z ${HP_PROGRESS_FD:-} ]] || return 1
     case ${HOSTPILOT_PROGRESS:-auto} in
         1) return 0 ;;
         0) return 1 ;;
-        *) [[ -t 2 ]] ;;
+        *) [[ $RUN_LIVE -eq 1 && -t 2 ]] && ((${#RUN_HOSTS[@]} > 1)) ;;
     esac
 }
 
@@ -47,7 +65,6 @@ _runner_live_on() {
 _runner_live() {
     local total=${#RUN_HOSTS[@]} h rc label ms c='' r='' t
     _runner_live_on || return 0
-    ((total > 1)) || return 0
     for h in "${RUN_HOSTS[@]}"; do
         [[ -n ${_RUN_SHOWN[$h]+x} || ! -e $RUN_DIR/$h.rc ]] && continue
         _RUN_SHOWN[$h]=1
@@ -63,9 +80,9 @@ _runner_live() {
             ((rc == 255)) && label="FAILED (ssh error 255)"
         fi
         [[ -n $c ]] && r=$C_RESET
-        t=''
         ms=$(cat "$RUN_DIR/$h.ms" 2>/dev/null)
-        hp_is_int "$ms" && t=$(printf ' (%d.%ds)' $((ms / 1000)) $(((ms % 1000) / 100)))
+        hp_is_int "$ms" || ms=0
+        t=$(printf ' (%d.%ds)' $((ms / 1000)) $(((ms % 1000) / 100)))
         printf '  [%d/%d] %s %s%s%s%s\n' "$_RUN_DONE" "$total" "$h" "$c" "$label" "$r" "$t" >&2
     done
     return 0
@@ -147,13 +164,17 @@ run_on_hosts() {
     if [[ $RUN_NO_PROBE -eq 1 || $DRY_RUN -eq 1 ]]; then
         todo=("$@")
     else
+        local t0 probe_ms
+        t0=$(hp_now_ms)
         probe_hosts "$@"
+        probe_ms=$(($(hp_now_ms) - t0))
         for h in "$@"; do
             if [[ ${REACH[$h]} == 1 ]]; then
                 todo+=("$h")
             else
                 hp_unreach_msg "$h" "${REACH_WHY[$h]:-}" >"$RUN_DIR/$h.out"
                 : >"$RUN_DIR/$h.unreachable"
+                printf '%d\n' "$probe_ms" >"$RUN_DIR/$h.ms"
                 printf '255\n' >"$RUN_DIR/$h.rc"
             fi
         done
@@ -300,15 +321,15 @@ runner_report() {
     fi
 }
 
-# Extract the JSON object a remote script printed (last line starting with '{').
+# Extract the JSON object a remote script printed (last line starting with '{' and ending
+# with '}'), with invalid UTF-8 dropped. Done by awk: the line can be megabytes long.
 runner_host_json() {
-    local h=$1 line found=''
-    [[ -f $RUN_DIR/$h.out ]] || return 1
-    while IFS= read -r line; do
-        line=${line%$'\r'}
-        line=$(hp_trim "$line")
-        [[ ${line:0:1} == '{' && ${line: -1} == '}' ]] && found=$line
-    done <"$RUN_DIR/$h.out"
+    local h=$1 found
+    [[ -s $RUN_DIR/$h.out ]] || return 1
+    found=$(LC_ALL=C tr -d '\r' <"$RUN_DIR/$h.out" | _hp_utf8_clean | LC_ALL=C awk '
+        { sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "") }
+        /^\{.*\}$/ { l = $0 }
+        END { if (l != "") print l }')
     [[ -n $found ]] || return 1
     printf '%s' "$found"
 }
@@ -322,32 +343,80 @@ _runner_error_line() {
         while IFS= read -r line; do
             line=$(hp_trim "${line%$'\r'}")
             [[ -z $line || $line == "At line:"* || $line == "At "*":"*" char:"* || $line == "+ "* || $line == "+" ]] && continue
-            printf '%s' "$line"
+            [[ $line == "[dry-run]"* || $line == "{"*"}" ]] && continue
+            printf '%s' "${line:0:2000}"
             return 0
         done <"$f"
     done
 }
 
-# JSON array: [{"host":..,"address":..,"os":..,"ok":bool,"data":{..}|null[,"error":".."]}]
+# JSON CONTRACT (hostpilot >= 1.2; the MCP server depends on it). One array, one element
+# per host, in inventory order:
+#   {"host":"web01","address":"10.0.0.1","os":"linux",
+#    "ok":true,                      true for status ok / would_run
+#    "status":"ok|failed|unreachable|would_run",
+#    "rc":0,                         exit code of the per-host job (255: ssh error or unreachable)
+#    "duration_ms":812,              time spent on the host (unreachable: the probe time)
+#    "data":{...}|null,              JSON printed by the remote script, when it has a JSON mode
+#    "output":"...",                 stdout + stderr as text (control chars stripped); "" when data
+#    "error":"..."}                  most useful error line, "" when ok
+# Kept from 1.1 for compatibility: "dry_run":true (would_run) and "exit_code" (failed).
+# update apply adds two top-level fields: "reboot_required": true|false|null (null = unknown:
+# unreachable, dry run, or no "Reboot required:" line) and "rebooted": true|false.
+# A host whose job succeeded but printed no JSON although RUN_JSON_EXPECT=1 is "failed".
 runner_json() {
-    local h data first=1 state
+    local h first=1
     printf '['
     for h in "${RUN_HOSTS[@]}"; do
         ((first)) || printf ','
         first=0
-        state=${RUN_STATE[$h]}
-        printf '{"host":%s,"address":%s,"os":%s,' "$(hp_json_str "$h")" "$(hp_json_str "${HOST_ADDR[$h]}")" "$(hp_json_str "${HOST_OS[$h]}")"
-        if [[ $state == UNREACHABLE ]]; then
-            printf '"ok":false,"data":null,"error":"unreachable"}'
-        elif [[ $state == OK ]] && data=$(runner_host_json "$h"); then
-            printf '"ok":true,"data":%s}' "$data"
-        elif [[ $state == OK ]]; then
-            printf '"ok":false,"data":null,"error":%s}' "$(hp_json_str "remote script returned no JSON: $(_runner_error_line "$h")")"
-        elif [[ $state == DRY-RUN ]]; then
-            printf '"ok":true,"data":null,"dry_run":true}'
-        else
-            printf '"ok":false,"data":null,"exit_code":%d,"error":%s}' "${RUN_RC[$h]}" "$(hp_json_str "$(_runner_error_line "$h")")"
-        fi
+        runner_json_host "$h"
     done
     printf ']\n'
+}
+
+# One element of the array above (no newline).
+runner_json_host() {
+    local h=$1 state=${RUN_STATE[$1]} rc=${RUN_RC[$1]:-0} ms data='null' status ok error='' extra=''
+    local out_files=("$RUN_DIR/$h.out" "$RUN_DIR/$h.err") output
+    ms=$(cat "$RUN_DIR/$h.ms" 2>/dev/null)
+    hp_is_int "$ms" || ms=0
+    hp_is_int "$rc" || rc=1
+    case $state in
+        UNREACHABLE)
+            status=unreachable ok=false
+            error=$(_runner_error_line "$h")
+            [[ -n $error ]] || error=unreachable ;;
+        DRY-RUN)
+            status=would_run ok=true extra=',"dry_run":true' ;;
+        OK)
+            status=ok ok=true
+            if [[ $DRY_RUN -ne 1 ]] && data=$(runner_host_json "$h"); then
+                out_files=()
+            else
+                data=null
+                if [[ $RUN_JSON_EXPECT -eq 1 ]]; then
+                    status=failed ok=false
+                    error="remote script returned no JSON: $(_runner_error_line "$h")"
+                    error=${error%: }
+                fi
+            fi ;;
+        *)
+            status=failed ok=false extra=",\"exit_code\":$rc"
+            error=$(_runner_error_line "$h")
+            if [[ -z $error ]]; then
+                if ((rc == 255)); then error="ssh error (exit 255)"; else error="failed with exit code $rc"; fi
+            fi ;;
+    esac
+    if ((${#out_files[@]})); then output=$(hp_json_text "${out_files[@]}"); else output='""'; fi
+    if [[ $RUN_JSON_REBOOT -eq 1 ]]; then
+        local req=unknown rebooted=false
+        [[ -f $RUN_DIR/$h.reboot ]] && read -r req rebooted <"$RUN_DIR/$h.reboot"
+        case $req in yes) req=true ;; no) req=false ;; *) req=null ;; esac
+        [[ $rebooted == true ]] || rebooted=false
+        extra+=",\"reboot_required\":$req,\"rebooted\":$rebooted"
+    fi
+    printf '{"host":%s,"address":%s,"os":%s,"ok":%s,"status":"%s","rc":%d,"duration_ms":%d,"data":%s,"output":%s,"error":%s%s}' \
+        "$(hp_json_str "$h")" "$(hp_json_str "${HOST_ADDR[$h]}")" "$(hp_json_str "${HOST_OS[$h]}")" \
+        "$ok" "$status" "$rc" "$ms" "$data" "$output" "$(hp_json_str "$error")" "$extra"
 }

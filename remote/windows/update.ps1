@@ -1,8 +1,13 @@
 <#
   hostpilot remote agent - Windows Update (Windows, PowerShell 5.1+)
 
-  Usage:   update.ps1 -Mode check|apply
+  Usage:   update.ps1 -Mode check [-Json] | -Mode apply
     check  search for applicable software updates and list them (installs nothing)
+           -Json: one JSON object on one line (same keys as update.sh check --json):
+           {"manager":"Windows Update Agent API","pending":N,"security":N,"security_known":true,
+            "held_back":0,"reboot_required":false,"reboot_reason":"","warnings":[],
+            "packages":[{"name":"<update title>","current":"","available":"KB5034441","security":true,
+                         "kb":"KB5034441","severity":"Important"}]}
     apply  download and install every applicable update; NEVER reboots
   Uses the PSWindowsUpdate module when it is installed, otherwise the built-in Windows
   Update Agent COM API (Microsoft.Update.Session), available on every Windows Server
@@ -13,7 +18,7 @@
   Always reports whether a reboot is required.
   Exit codes: 0 ok, 1 failure.
 #>
-param([string]$Mode = '')
+param([string]$Mode = '', [switch]$Json)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -29,6 +34,7 @@ function Exit-WithError {
 
 $Mode = $Mode.ToLowerInvariant()
 if (@('check', 'apply') -notcontains $Mode) { Exit-WithError "expected -Mode check or -Mode apply" }
+if ($Json -and $Mode -ne 'check') { Exit-WithError "-Json is only supported with -Mode check" }
 
 # Install worker. Runs in-process or, as fallback, as a SYSTEM scheduled task.
 # It writes progress lines to the pipeline and (optionally) to a log file and always ends
@@ -181,6 +187,35 @@ try {
             }
         }
         $security = @($items | Where-Object { $_.Severity }).Count
+        if ($Json) {
+            $reboot = Test-RebootRequired
+            $reason = ''
+            if ($reboot) { $reason = 'Windows reports a pending reboot' }
+            $pk = New-Object System.Collections.Generic.List[object]
+            foreach ($i in $items) {
+                $pk.Add([ordered]@{
+                    name      = [string]$i.Title
+                    current   = ''
+                    available = [string]$i.KB
+                    security  = [bool]$i.Severity
+                    kb        = [string]$i.KB
+                    severity  = [string]$i.Severity
+                })
+            }
+            $out = [ordered]@{
+                manager         = $source
+                pending         = $items.Count
+                security        = $security
+                security_known  = $true
+                held_back       = 0
+                reboot_required = [bool]$reboot
+                reboot_reason   = $reason
+                warnings        = @()
+                packages        = $pk.ToArray()
+            }
+            ConvertTo-Json -InputObject $out -Compress -Depth 5
+            exit 0
+        }
         Write-KV 'Update source' $source
         Write-KV 'Pending updates' $items.Count
         Write-KV 'Security updates' $security

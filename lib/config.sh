@@ -196,8 +196,10 @@ config_load_secrets() {
         return 0
     fi
     [[ -f $HP_SECRETS_FILE ]] || return 0
-    mode=$(stat -c '%a' "$HP_SECRETS_FILE" 2>/dev/null) || mode=777
-    if [[ ${mode: -2} != 00 ]]; then
+    mode=$(hp_file_mode "$HP_SECRETS_FILE") || mode=777
+    # Windows Git Bash emulates file modes (chmod has no effect): there the file is protected
+    # by the NTFS permissions of the user profile instead.
+    if [[ ${mode: -2} != 00 ]] && ! hp_is_msys; then
         err "$HP_SECRETS_FILE has permissions $mode; it must be private: chmod 600 '$HP_SECRETS_FILE'"
         return 1
     fi
