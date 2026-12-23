@@ -12,14 +12,21 @@ import subprocess
 import sys
 from collections.abc import Sequence
 
-from hostpilot_mcp.cli_runner import IS_WINDOWS, CliNotFoundError, CliRunner, forward_to_wsl
+from hostpilot_mcp.cli_runner import (
+    IS_WINDOWS,
+    CliNotFoundError,
+    CliRunner,
+    child_env,
+    forward_to_wsl,
+    git_bash_env,
+)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run ``hostpilot ARGS`` with the terminal attached and return its exit code."""
     args = list(sys.argv[1:] if argv is None else argv)
     runner = CliRunner(os.environ.get("HOSTPILOT_BIN", ""), os.environ.get("HOSTPILOT_BASH", ""))
-    env = dict(os.environ)
+    env = child_env(os.environ)
     try:
         cmd = [*runner.base_argv(), *args]
         bash = runner.bash_info()
@@ -28,8 +35,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     if bash is not None and bash.kind == "wsl":
         forward_to_wsl(env)
+    if bash is not None and bash.kind == "gitbash":
+        git_bash_env(env)
     if not IS_WINDOWS and argv is None:
-        os.execv(cmd[0], cmd)  # replaces this process: signals and the TTY behave exactly as with bash
+        os.execve(cmd[0], cmd, env)  # replaces this process: signals and the TTY behave exactly as with bash
     try:
         return subprocess.call(cmd, env=env)
     except KeyboardInterrupt:

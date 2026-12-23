@@ -14,6 +14,7 @@ from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from hostpilot_mcp import __version__
+from hostpilot_mcp.ratelimit import MAX_CLI_RUNS_PER_MINUTE, MAX_WRITE_CALLS_PER_MINUTE
 
 Transport = Literal["stdio", "http"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
@@ -41,12 +42,18 @@ class Settings:
     host: str = "127.0.0.1"
     port: int = 8765
     auth_token: str = field(default="", repr=False)
+    allowed_hosts: str = ""
     max_output_chars: int = 20000
     log_level: LogLevel = "INFO"
     hostpilot_bin: str = ""
     bash: str = ""
     timeout: float = 120.0
     long_timeout: float = 1800.0
+
+    @property
+    def allowed_host_list(self) -> list[str]:
+        """``--allowed-hosts`` as a list."""
+        return [h.strip() for h in self.allowed_hosts.split(",") if h.strip()]
 
     @property
     def effective_write_targets(self) -> str:
@@ -90,7 +97,12 @@ class Settings:
             "confirmation": "two-step: plan (dry run) -> confirmation_token -> apply; "
             "plus a user prompt when the client supports elicitation",
             "max_output_chars": self.max_output_chars,
+            **({"http_allowed_hosts": self.allowed_host_list} if self.allowed_host_list else {}),
             "timeouts_seconds": {"read": self.timeout, "long": self.long_timeout},
+            "rate_limits_per_minute": {
+                "hostpilot_runs": MAX_CLI_RUNS_PER_MINUTE,
+                "write_tool_calls": MAX_WRITE_CALLS_PER_MINUTE,
+            },
         }
 
 
@@ -154,6 +166,7 @@ def from_env(env: Mapping[str, str]) -> Settings:
         host=env.get("HOSTPILOT_MCP_HOST", "").strip() or "127.0.0.1",
         port=_env_int(env, "HOSTPILOT_MCP_PORT", 8765),
         auth_token=env.get("HOSTPILOT_MCP_TOKEN", ""),
+        allowed_hosts=env.get("HOSTPILOT_MCP_ALLOWED_HOSTS", ""),
         max_output_chars=_env_int(env, "HOSTPILOT_MCP_MAX_OUTPUT", 20000),
         log_level=level,  # type: ignore[arg-type]
         hostpilot_bin=env.get("HOSTPILOT_BIN", ""),
@@ -189,7 +202,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     a(
         "--allow-write",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=None,
         help="register state-changing tools [HOSTPILOT_MCP_ALLOW_WRITE=1]",
     )
@@ -201,13 +214,13 @@ def build_parser() -> argparse.ArgumentParser:
     a(
         "--allow-run-command",
         dest="allow_run",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=None,
         help="also register run_command (needs --allow-write) [HOSTPILOT_MCP_ALLOW_RUN=1]",
     )
     a(
         "--allow-restore-in-place",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=None,
         help="allow restores to / or C:\\ instead of only a staging dir [HOSTPILOT_MCP_ALLOW_RESTORE_IN_PLACE=1]",
     )
@@ -218,6 +231,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--auth-token",
         metavar="TOKEN",
         help="HTTP bearer token, required off loopback [HOSTPILOT_MCP_TOKEN] (prefer the env var)",
+    )
+    a(
+        "--allowed-hosts",
+        metavar="H1,H2",
+        help="off loopback: also check the Host/Origin headers against these names [HOSTPILOT_MCP_ALLOWED_HOSTS]",
     )
     a(
         "--max-output-chars",

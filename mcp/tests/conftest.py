@@ -49,7 +49,14 @@ class FakeLog:
 def fake_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeLog:
     path = tmp_path / "calls.jsonl"
     monkeypatch.setenv("FAKE_HP_LOG", str(path))
-    for var in ("FAKE_HP_SCENARIO", "FAKE_HP_OUTPUT", "HOSTPILOT_ACTOR_CLIENT"):
+    for var in (
+        "FAKE_HP_SCENARIO",
+        "FAKE_HP_OUTPUT",
+        "FAKE_HP_EXTRA_BACKUPS_JSON",
+        "FAKE_HP_SLEEP_ON_APPLY",
+        "FAKE_HP_HISTORY_JSON",
+        "HOSTPILOT_ACTOR_CLIENT",
+    ):
         monkeypatch.delenv(var, raising=False)
     return FakeLog(path)
 

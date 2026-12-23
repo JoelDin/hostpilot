@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
@@ -39,8 +40,11 @@ def _alive(pid: int) -> bool:
     except PermissionError:
         return True
     # a zombie still answers kill(0); check /proc when available
-    stat = Path(f"/proc/{pid}/stat")
-    return not (stat.exists() and stat.read_text().split()[2] == "Z")
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError, IndexError):
+        return not Path("/proc").is_dir()  # gone (or no /proc: trust kill(0))
+    return state != "Z"
 
 
 def _wait_dead(pid: int, seconds: float = 10) -> bool:
@@ -225,3 +229,64 @@ def test_base_argv_per_bash_kind(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     monkeypatch.setattr(cli_runner, "find_bash", lambda explicit="": wsl)
     argv = CliRunner(str(script)).base_argv()
     assert argv[:3] == ["wsl.exe", "-e", "bash"] and len(argv) == 4
+
+
+def test_child_env_drops_server_settings_and_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """m6: the HTTP bearer token and other server settings never reach the CLI (or WSL)."""
+    monkeypatch.setenv("HOSTPILOT_MCP_TOKEN", "s3cret")
+    monkeypatch.setenv("HOSTPILOT_MCP_ALLOW_WRITE", "1")
+    monkeypatch.setenv("hostpilot_mcp_token", "s3cret")  # case-insensitive on Windows
+    monkeypatch.setenv("HOSTPILOT_BIN", "/x/hostpilot")
+    monkeypatch.setenv("HOSTPILOT_DATA_DIR", "/data")
+    env = CliRunner(str(FAKE)).build_env("c")
+    assert "s3cret" not in "".join(env.values())
+    assert not [k for k in env if k.upper().startswith("HOSTPILOT_MCP_") or k.upper() == "HOSTPILOT_BIN"]
+    assert env["HOSTPILOT_DATA_DIR"] == "/data"  # CLI settings still pass
+    wsl_env = {**os.environ}
+    cli_runner.forward_to_wsl(wsl_env)
+    assert "HOSTPILOT_MCP_TOKEN" not in wsl_env["WSLENV"] and "HOSTPILOT_DATA_DIR/p" in wsl_env["WSLENV"]
+
+
+def test_git_bash_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """m7: under Git Bash, no globbing of unquoted words and no /path argument rewriting."""
+    env = {"MSYS": "winsymlinks:nativestrict"}
+    cli_runner.git_bash_env(env)
+    assert env == {"MSYS": "winsymlinks:nativestrict noglob", "MSYS2_ARG_CONV_EXCL": "*"}
+    script = tmp_path / "hostpilot"
+    script.write_text("#!/usr/bin/env bash\n")
+    gitbash = cli_runner.BashInfo("gitbash", ("C:/Program Files/Git/bin/bash.exe",), "5.2.0")
+    monkeypatch.setattr(cli_runner, "find_bash", lambda explicit="": gitbash)
+    monkeypatch.delenv("MSYS", raising=False)
+    env = CliRunner(str(script), config_dir="C:\\cfg").build_env()
+    assert env["MSYS"] == "noglob" and env["MSYS2_ARG_CONV_EXCL"] == "*"
+    assert env["HOSTPILOT_CONFIG_DIR"] == "C:/cfg"
+
+
+def _real_bash_ok() -> bool:
+    try:
+        script = find_hostpilot()
+        return script.suffix != ".py" and cli_runner.bash_version_ok(cli_runner.find_bash().version)
+    except CliNotFoundError:
+        return False
+
+
+TRICKY = """echo "double $HOME" 'single' * ? [ab] \\back\\slash /etc/hosts C:\\x `id` $(id) ; a|b && c > /dev/null # end"""
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(not _real_bash_ok(), reason="needs the real CLI and bash >= 4.4 (Git Bash on Windows)")
+async def test_real_cli_passes_command_verbatim(tmp_path: Path) -> None:
+    """m7: the real bundled CLI, through the real bash (Git Bash on Windows), receives run_command's
+    command byte for byte: no globbing, no MSYS path conversion, no shell re-parsing."""
+    runner = CliRunner(
+        config_dir=str(tmp_path / "cfg"), extra_env={"HOSTPILOT_DATA_DIR": (tmp_path / "data").as_posix()}
+    )
+    res = await runner.run(["init"], timeout=60)
+    assert res.rc == 0, res.stderr
+    res = await runner.run(["hosts", "add", "h1", "127.0.0.1", "linux"], timeout=60)
+    assert res.rc == 0, res.stderr
+    res = await runner.run(["run", "-t", "h1", "--dry-run", "--json", "--", TRICKY], timeout=60)
+    assert res.rc == 0, res.stderr
+    (host,) = json.loads(res.stdout)
+    assert host["status"] == "would_run"
+    assert host["output"].endswith(f"with command on stdin: {TRICKY}")

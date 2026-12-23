@@ -255,7 +255,8 @@ class TokenManager:
                 )
             if tuple(hosts) != rec.hosts:
                 raise ToolError(
-                    "the selected hosts changed since the plan (the inventory changed). "
+                    "the selected hosts or backups changed since the plan (the inventory changed or a "
+                    "newer backup appeared). "
                     "Call the tool again without confirmation_token to get a fresh plan."
                 )
             raise ToolError("invalid confirmation_token. Call the tool again without confirmation_token.")
@@ -304,3 +305,100 @@ def validate_backup_id(backup_id: str) -> str:
             f"invalid backup id {backup_id!r}: use an id from list_backups (e.g. web01_20260120-151000) or HOST:latest"
         )
     return backup_id
+
+
+# --------------------------------------------------------------------------------------------
+# Restore destinations
+
+_POSIX_FORBIDDEN = ("/proc", "/sys", "/dev", "/run")
+_WINDOWS_FORBIDDEN = ("windows", "program files", "program files (x86)", "programdata")
+_DEST_BAD_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+
+
+class Destination(str):
+    """A validated restore destination (``is_root``: the filesystem root, i.e. in place)."""
+
+    is_root: bool
+
+    def __new__(cls, value: str, is_root: bool) -> Destination:
+        obj = super().__new__(cls, value)
+        obj.is_root = is_root
+        return obj
+
+
+def normalize_destination(dest: str, windows: bool) -> Destination:
+    """Validate and normalize a restore destination for a Linux or Windows host.
+
+    The path must be absolute and is checked lexically: ``.``/``..`` segments, device and UNC
+    prefixes (``\\\\?\\``, ``\\\\server``), pseudo filesystems (/proc, /sys, /dev, /run) and
+    Windows system folders are refused, because they reach (or alias) the filesystem root.
+    POSIX staging directories must be at least two levels deep (``/root/restore``). The result
+    has ``is_root`` set when the path is the root itself (an in-place restore).
+
+    Raises:
+        ToolError: with the reason.
+    """
+    raw = dest.strip()
+    hint = "use a dedicated staging directory such as " + ("C:\\restore" if windows else "/root/restore")
+    if not raw:
+        raise ToolError(f"destination is empty: {hint}")
+    if _DEST_BAD_CHARS.search(raw):
+        raise ToolError("destination contains control characters")
+    if windows:
+        path = raw.replace("/", "\\")
+        if path.startswith("\\\\") or path.startswith("\\"):
+            raise ToolError(
+                f"destination {raw!r}: UNC, device (\\\\?\\) and drive-relative paths are not allowed; {hint}"
+            )
+        m = re.fullmatch(r"([A-Za-z]):\\(.*)", path)
+        if not m:
+            raise ToolError(f"destination {raw!r} must be an absolute path with a drive letter; {hint}")
+        drive, rest = m.group(1).upper(), m.group(2)
+        parts = [p for p in rest.split("\\") if p]
+        if any(p in (".", "..") or p.rstrip(". ") != p for p in parts):
+            raise ToolError(
+                f"destination {raw!r} must not contain '.' or '..' segments (or trailing dots/spaces)"
+            )
+        if not parts:
+            return Destination(f"{drive}:\\", True)
+        if parts[0].lower() in _WINDOWS_FORBIDDEN:
+            raise ToolError(f"destination {raw!r} is inside a Windows system folder; {hint}")
+        return Destination(f"{drive}:\\" + "\\".join(parts), False)
+
+    if not raw.startswith("/"):
+        raise ToolError(f"destination {raw!r} must be an absolute path; {hint}")
+    parts = [p for p in raw.split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        raise ToolError(f"destination {raw!r} must not contain '.' or '..' segments")
+    if not parts:
+        return Destination("/", True)
+    norm = "/" + "/".join(parts)
+    if any(norm == f or norm.startswith(f + "/") for f in _POSIX_FORBIDDEN):
+        raise ToolError(
+            f"destination {raw!r} is inside a pseudo filesystem (/proc, /sys, /dev, /run); {hint}"
+        )
+    if len(parts) < 2:
+        raise ToolError(f"destination {raw!r} is a top-level directory; {hint} (at least two levels deep)")
+    return Destination(norm, False)
+
+
+def resolve_backup_ref(ref: str, index: Sequence[Mapping[str, Any]]) -> tuple[str, str]:
+    """Resolve a backup reference to a concrete ``(id, host)`` using ``backup list --json``.
+
+    ``ref`` is an id, ``HOST:latest`` or a bare host name (its newest backup). Resolving
+    here, at plan time, binds the plan to one archive even if a newer backup appears before
+    the plan is confirmed.
+
+    Raises:
+        ToolError: invalid or unknown reference.
+    """
+    ref = validate_backup_id(ref)
+    for b in index:
+        if str(b.get("id")) == ref:
+            return ref, str(b.get("host"))
+    host = ref.removesuffix(":latest")
+    mine = [b for b in index if str(b.get("host")) == host]
+    if not mine:
+        raise ToolError(f"unknown backup '{ref}'. Use list_backups to see the ids.")
+    newest = max(mine, key=lambda b: (str(b.get("created", "")), str(b.get("id", ""))))
+    return str(newest["id"]), host

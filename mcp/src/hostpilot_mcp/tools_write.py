@@ -8,7 +8,6 @@ confirmation_token, nothing executed; second call with the token -> optional use
 # No `from __future__ import annotations`: the resolver annotations below are built at
 # registration time and must be real objects, not strings.
 
-import re
 from typing import Annotated, Any, Literal
 
 from mcp.server import MCPServer
@@ -19,8 +18,14 @@ from pydantic import Field
 
 from hostpilot_mcp.confirm import Confirmation, make_confirm_resolver
 from hostpilot_mcp.models import ActionResult
-from hostpilot_mcp.safety import validate_backup_id, validate_service_name
+from hostpilot_mcp.safety import (
+    normalize_destination,
+    resolve_backup_ref,
+    validate_backup_id,
+    validate_service_name,
+)
 from hostpilot_mcp.service import Hostpilot
+from hostpilot_mcp.tooling import tool
 from hostpilot_mcp.tools_read import TARGETS_DESC
 
 Token = Annotated[
@@ -40,15 +45,6 @@ def _annotations(*, destructive: bool, idempotent: bool = False, remote: bool = 
     )
 
 
-def _is_root(path: str) -> bool:
-    p = path.strip().replace("\\", "/").rstrip("/")
-    return p == "" or bool(re.fullmatch(r"[A-Za-z]:", p))
-
-
-def _is_absolute(path: str) -> bool:
-    return path.startswith("/") or bool(re.match(r"^[A-Za-z]:[\\/]", path))
-
-
 def register_write_tools(server: MCPServer, hp: Hostpilot) -> None:
     """Register the state-changing tools on ``server`` (call only when writes are allowed)."""
 
@@ -58,7 +54,7 @@ def register_write_tools(server: MCPServer, hp: Hostpilot) -> None:
     async def write_hosts(targets: str, ctx: Context) -> list[str]:
         return hp.policy.resolve_write(targets, await hp.inventory(ctx))
 
-    @server.tool(title="Start/stop/restart a service", annotations=_annotations(destructive=True))
+    @tool(server, "Start/stop/restart a service", _annotations(destructive=True))
     async def manage_service(
         name: Annotated[str, Field(description="Service name, e.g. nginx, sshd, Spooler")],
         action: Annotated[
@@ -82,34 +78,43 @@ def register_write_tools(server: MCPServer, hp: Hostpilot) -> None:
             "manage_service", args, hosts, cli, f"{action} service '{service}'", ctx, confirmation
         )
 
-    @server.tool(title="Install updates", annotations=_annotations(destructive=True))
+    @tool(server, "Install updates", _annotations(destructive=True))
     async def apply_updates(
         targets: WriteTargets,
         ctx: Context,
         confirmation: confirm("apply_updates"),
-        reboot_after_update: Annotated[
+        reboot_if_required: Annotated[
             bool,
-            Field(description="Reboot each host after a successful update (always, not only when required)"),
+            Field(
+                description="After a successful update, reboot only the hosts whose update reports that a "
+                "reboot is required; the others keep running"
+            ),
         ] = False,
         confirmation_token: Token = "",
     ) -> Result:
         """Install all pending updates non-interactively (apt/dnf/yum/zypper/pacman, Windows Update).
 
-        Hosts never reboot unless reboot_after_update=true. Use check_updates first. Can take many minutes.
-        Two steps: call without confirmation_token to get a dry-run plan and a token (nothing runs); show the
-        plan to the user; only if they approve, call again with identical arguments and the token.
+        Hosts never reboot unless reboot_if_required=true, and then only the ones that need it (each host
+        result has reboot_required and rebooted). To reboot unconditionally, use reboot_hosts afterwards.
+        Use check_updates first. Can take many minutes.
+
+        Two steps: call without confirmation_token to get a dry-run plan and a token (nothing runs); show the plan to the user; only if they approve, call again with identical arguments and the token.
         """
         hosts = await write_hosts(targets, ctx)
         args = {
             "targets": targets,
-            "reboot_after_update": reboot_after_update,
+            "reboot_if_required": reboot_if_required,
             "confirmation_token": confirmation_token,
         }
-        cli = ["update", "apply", "-t", ",".join(hosts)] + (["--reboot"] if reboot_after_update else [])
-        what = "install all pending updates" + (" and REBOOT" if reboot_after_update else "")
+        cli = ["update", "apply", "-t", ",".join(hosts)]
+        if reboot_if_required:
+            cli.append("--reboot-if-required")
+        what = "install all pending updates" + (
+            " and REBOOT the hosts that require it" if reboot_if_required else " (no reboot)"
+        )
         return await hp.write("apply_updates", args, hosts, cli, what, ctx, confirmation, long=True)
 
-    @server.tool(title="Reboot hosts", annotations=_annotations(destructive=True))
+    @tool(server, "Reboot hosts", _annotations(destructive=True))
     async def reboot_hosts(
         targets: WriteTargets,
         ctx: Context,
@@ -126,7 +131,7 @@ def register_write_tools(server: MCPServer, hp: Hostpilot) -> None:
         cli = ["reboot", "-t", ",".join(hosts)]
         return await hp.write("reboot_hosts", args, hosts, cli, "REBOOT", ctx, confirmation, long=True)
 
-    @server.tool(title="Shut down hosts", annotations=_annotations(destructive=True))
+    @tool(server, "Shut down hosts", _annotations(destructive=True))
     async def shutdown_hosts(
         targets: WriteTargets,
         ctx: Context,
@@ -145,7 +150,7 @@ def register_write_tools(server: MCPServer, hp: Hostpilot) -> None:
             "shutdown_hosts", args, hosts, cli, "SHUT DOWN (power off)", ctx, confirmation, long=True
         )
 
-    @server.tool(title="Create backups", annotations=_annotations(destructive=False))
+    @tool(server, "Create backups", _annotations(destructive=True))
     async def create_backup(
         targets: WriteTargets,
         ctx: Context,
@@ -160,7 +165,8 @@ def register_write_tools(server: MCPServer, hp: Hostpilot) -> None:
     ) -> Result:
         """Back up files of the selected hosts into local tar.gz archives (LVM snapshot when possible).
 
-        Adds archives; changes nothing on the hosts. Can take many minutes.
+        Changes nothing on the hosts, but backup retention (BACKUP_RETENTION) may delete the oldest local
+        backups of these hosts. Can take many minutes.
         Two steps: call without confirmation_token to get a dry-run plan and a token (nothing runs); show the
         plan to the user; only if they approve, call again with identical arguments and the token.
         """
@@ -170,54 +176,66 @@ def register_write_tools(server: MCPServer, hp: Hostpilot) -> None:
         what = "back up " + (f"'{paths.strip()}'" if paths.strip() else "the configured paths")
         return await hp.write("create_backup", args, hosts, cli, what, ctx, confirmation, long=True)
 
-    async def backup_index(ctx: Context) -> dict[str, str]:
+    async def backup_index(ctx: Context) -> list[dict[str, Any]]:
         payload, _ = await hp.run_json(["backup", "list"], ctx)
-        items = payload if isinstance(payload, list) else []
-        return {str(b.get("id")): str(b.get("host")) for b in items if isinstance(b, dict)}
+        return [b for b in payload if isinstance(b, dict)] if isinstance(payload, list) else []
 
-    async def backup_host(backup_id: str, ctx: Context, index: dict[str, str], visible: set[str]) -> str:
-        bid = validate_backup_id(backup_id)
-        host = index.get(bid) or (bid.removesuffix(":latest") if bid.endswith(":latest") else "")
-        if not host or host not in visible:
+    def concrete_backup(ref: str, index: list[dict[str, Any]], visible: set[str]) -> tuple[str, str]:
+        validate_backup_id(ref)  # its own, precise error for paths and odd characters
+        try:
+            bid, host = resolve_backup_ref(ref, index)
+        except ToolError:
             raise ToolError(
-                f"unknown or not allowed backup id '{backup_id}'. Use list_backups to see the ids."
-            )
-        return host
+                f"unknown or not allowed backup id '{ref}'. Use list_backups to see the ids."
+            ) from None
+        if host not in visible:
+            raise ToolError(f"unknown or not allowed backup id '{ref}'. Use list_backups to see the ids.")
+        return bid, host
 
-    @server.tool(title="Restore a backup", annotations=_annotations(destructive=True))
+    @tool(server, "Restore a backup", _annotations(destructive=True))
     async def restore_backup(
         backup_id: Annotated[str, Field(description="Backup id from list_backups, or HOST:latest")],
         ctx: Context,
         confirmation: confirm("restore_backup"),
         target_host: Annotated[
-            str, Field(description="Host to restore onto (same OS). Empty = the host the backup came from")
+            str,
+            Field(
+                description="Host to restore onto (same OS, must be writable on this server). Empty = the host "
+                "the backup came from"
+            ),
         ] = "",
         destination: Annotated[
             str,
             Field(
-                description="Absolute staging directory on the host to extract into, e.g. /root/restore. "
-                "Required unless the server allows in-place restores"
+                description="Absolute staging directory on the target host to extract into, e.g. /root/restore "
+                "(at least two levels deep) or C:\\restore. Required unless the server allows in-place restores"
             ),
         ] = "",
         confirmation_token: Token = "",
     ) -> Result:
         """Restore a backup archive onto a host, into a staging directory (recommended) or in place.
 
-        Extracting into a directory overwrites files there. Two steps: call without confirmation_token to get a
-        dry-run plan and a token (nothing runs); show the plan to the user; only if they approve, call again
-        with identical arguments and the token.
+        Extracting overwrites files with the same names inside the destination. The backup of any visible host can
+        be restored onto another writable host of the same OS (e.g. to copy files between servers); the plan
+        names both hosts. HOST:latest is resolved to a concrete backup id when the plan is made.
+
+        Two steps: call without confirmation_token to get a dry-run plan and a token (nothing runs); show the plan to the user; only if they approve, call again with identical arguments and the token.
         """
         inventory = await hp.inventory(ctx)
         visible = {h.name for h in hp.policy.visible(inventory)}
-        source = await backup_host(backup_id, ctx, await backup_index(ctx), visible)
+        index = await backup_index(ctx)
+        bid, source = concrete_backup(backup_id, index, visible)
         target = target_host.strip() or source
         hosts = hp.policy.resolve_write(target, inventory)
         if len(hosts) != 1:
             raise ToolError("target_host must be exactly one host name")
-        dest = destination.strip()
-        if dest and not _is_absolute(dest):
-            raise ToolError(f"destination must be an absolute path, got {dest!r}")
-        in_place = not dest or _is_root(dest)
+        target_os = next((h.os for h in inventory if h.name == hosts[0]), "linux")
+        backup_os = next((str(b.get("os") or "") for b in index if b.get("id") == bid), "")
+        if backup_os and backup_os != target_os:
+            raise ToolError(f"backup {bid} is a {backup_os} backup; {hosts[0]} is {target_os}")
+        windows = target_os == "windows"
+        dest = normalize_destination(destination, windows) if destination.strip() else None
+        in_place = dest is None or dest.is_root
         if in_place and not hp.policy.allow_restore_in_place:
             raise ToolError(
                 "in-place restores (to / or C:\\) are disabled on this server: pass destination, an absolute "
@@ -229,49 +247,60 @@ def register_write_tools(server: MCPServer, hp: Hostpilot) -> None:
             "destination": destination,
             "confirmation_token": confirmation_token,
         }
-        cli = ["backup", "restore", validate_backup_id(backup_id), "--target", hosts[0]]
-        if dest:
-            cli += ["--to", dest]
+        cli = ["backup", "restore", bid, "--target", hosts[0]]
+        if dest is not None and not dest.is_root:
+            cli += ["--to", str(dest)]
         where = "IN PLACE (overwriting system files)" if in_place else f"into {dest}"
+        origin = "" if source == hosts[0] else f" (a backup of {source}, restored onto another host)"
         return await hp.write(
             "restore_backup",
             args,
             hosts,
             cli,
-            f"restore backup {backup_id} {where}",
+            f"restore backup {bid}{origin} {where}",
             ctx,
             confirmation,
             long=True,
+            backup_ids=[bid],
         )
 
-    @server.tool(title="Delete backups", annotations=_annotations(destructive=True, remote=False))
+    @tool(server, "Delete backups", _annotations(destructive=True, idempotent=True, remote=False))
     async def delete_backups(
-        backup_ids: Annotated[list[str], Field(min_length=1, description="Backup ids from list_backups")],
+        backup_ids: Annotated[
+            list[str], Field(min_length=1, description="Backup ids from list_backups (or HOST:latest)")
+        ],
         ctx: Context,
         confirmation: confirm("delete_backups"),
         confirmation_token: Token = "",
     ) -> Result:
         """Delete local backup archives (and their checksum/metadata files). Cannot be undone.
 
-        Two steps: call without confirmation_token to get a dry-run plan and a token (nothing runs); show the
-        plan to the user; only if they approve, call again with identical arguments and the token.
+        HOST:latest is resolved to a concrete backup id when the plan is made, so a backup created later is never deleted by mistake.
+
+        Two steps: call without confirmation_token to get a dry-run plan and a token (nothing runs); show the plan to the user; only if they approve, call again with identical arguments and the token.
         """
         inventory = await hp.inventory(ctx)
         visible = {h.name for h in hp.policy.visible(inventory)}
         index = await backup_index(ctx)
-        ids = [validate_backup_id(b) for b in backup_ids]
-        owners = [await backup_host(b, ctx, index, visible) for b in ids]
+        resolved = [concrete_backup(b, index, visible) for b in backup_ids]
+        ids = list(dict.fromkeys(bid for bid, _ in resolved))
+        owners = [host for _, host in resolved]
         hp.policy.check_writable(owners, inventory)
         hosts = list(dict.fromkeys(owners))
         args = {"backup_ids": backup_ids, "confirmation_token": confirmation_token}
         cli = ["backup", "delete", *ids]
         return await hp.write(
-            "delete_backups", args, hosts, cli, f"delete backup(s) {', '.join(ids)}", ctx, confirmation
+            "delete_backups",
+            args,
+            hosts,
+            cli,
+            f"delete backup(s) {', '.join(ids)}",
+            ctx,
+            confirmation,
+            backup_ids=ids,
         )
 
-    @server.tool(
-        title="Prune old backups", annotations=_annotations(destructive=True, idempotent=True, remote=False)
-    )
+    @tool(server, "Prune old backups", _annotations(destructive=True, idempotent=True, remote=False))
     async def prune_backups(
         targets: WriteTargets,
         keep: Annotated[int, Field(ge=1, le=1000, description="Backups to keep per host (newest ones)")],
@@ -294,7 +323,7 @@ def register_write_tools(server: MCPServer, hp: Hostpilot) -> None:
     if not hp.policy.allow_run:
         return
 
-    @server.tool(title="Run a command", annotations=_annotations(destructive=True))
+    @tool(server, "Run a command", _annotations(destructive=True))
     async def run_command(
         command: Annotated[
             str,

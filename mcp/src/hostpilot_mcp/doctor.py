@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import importlib.metadata
 import json
+import os
 import platform
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -36,11 +38,31 @@ class Report:
         self.lines.append(f"  [FAIL] {what}: {detail}")
 
 
-def client_config(settings: Settings) -> dict[str, object]:
-    """A generic ``mcpServers`` entry reflecting the current settings (no secrets)."""
+GIT_SOURCE = f"git+https://github.com/JoelDin/hostpilot@v{__version__}"
+IMAGE = f"ghcr.io/joeldin/hostpilot-mcp:{__version__}"
+CONTAINER_HOME = "/home/hostpilot"
+DOCKERENV = "/.dockerenv"
+
+
+def in_container() -> bool:
+    """True inside the hostpilot-mcp image (ENV HOSTPILOT_IN_CONTAINER=1) or another Docker container."""
+    return os.environ.get("HOSTPILOT_IN_CONTAINER") == "1" or os.path.exists(DOCKERENV)
+
+
+def cli_command() -> str:
+    """How to run the bundled CLI from a shell, for hints."""
+    if in_container():
+        return f"docker run --rm -it --entrypoint hostpilot -v ... {IMAGE}"
+    if shutil.which("hostpilot"):
+        return "hostpilot"
+    return f"uvx --from {GIT_SOURCE} hostpilot"
+
+
+def _policy_env(settings: Settings, container: bool = False) -> dict[str, str]:
     env: dict[str, str] = {}
-    if settings.config_dir:
-        env["HOSTPILOT_CONFIG_DIR"] = settings.config_dir
+    if settings.config_dir and not container:
+        # Absolute: GUI clients start the server from their own working directory.
+        env["HOSTPILOT_CONFIG_DIR"] = os.path.abspath(settings.config_dir)
     if settings.targets != "all":
         env["HOSTPILOT_MCP_TARGETS"] = settings.targets
     if settings.allow_write:
@@ -51,13 +73,64 @@ def client_config(settings: Settings) -> dict[str, object]:
         env["HOSTPILOT_MCP_ALLOW_RUN"] = "1"
     if settings.allow_restore_in_place:
         env["HOSTPILOT_MCP_ALLOW_RESTORE_IN_PLACE"] = "1"
-    entry: dict[str, object] = {
-        "command": "uvx",
-        "args": ["--from", "git+https://github.com/JoelDin/hostpilot", "hostpilot-mcp"],
-    }
+    return env
+
+
+def client_config(settings: Settings, uvx: str = "uvx") -> dict[str, object]:
+    """A generic ``mcpServers`` entry for ``uvx``, pinned to this version (no secrets)."""
+    entry: dict[str, object] = {"command": uvx, "args": ["--from", GIT_SOURCE, "hostpilot-mcp"]}
+    env = _policy_env(settings)
     if env:
         entry["env"] = env
     return {"mcpServers": {"hostpilot": entry}}
+
+
+def docker_client_config(settings: Settings) -> dict[str, object]:
+    """The ``docker run -i --rm`` form, for when doctor itself runs inside the image.
+
+    The host paths are placeholders: doctor cannot see the host's filesystem from in here.
+    """
+    args = ["run", "-i", "--rm"]
+    for name in _policy_env(settings, container=True):
+        args += ["-e", name]
+    args += [
+        "-v",
+        f"/home/YOU/.config/hostpilot:{CONTAINER_HOME}/.config/hostpilot:ro",
+        "-v",
+        f"/home/YOU/.ssh:{CONTAINER_HOME}/.ssh:ro",
+        "-v",
+        f"/home/YOU/.local/share/hostpilot:{CONTAINER_HOME}/.local/share/hostpilot",
+        IMAGE,
+    ]
+    entry: dict[str, object] = {"command": "docker", "args": args}
+    env = _policy_env(settings, container=True)
+    if env:
+        entry["env"] = env
+    return {"mcpServers": {"hostpilot": entry}}
+
+
+def print_client_configs(settings: Settings) -> None:
+    """The ready-to-paste client config(s) for where doctor is running."""
+    if in_container():
+        print("\nClient config (running inside the container: replace /home/YOU with your home directory;")
+        print("mcpServers format, see docs/mcp.md#docker for each client):")
+        print(json.dumps(docker_client_config(settings), indent=2))
+        return
+    print("\nClient config (mcpServers format; see docs/mcp.md for each client):")
+    print(json.dumps(client_config(settings), indent=2))
+    uvx = shutil.which("uvx")
+    if uvx:
+        print("\nGUI apps (Claude Desktop, Cursor...) may not see your shell's PATH; if they cannot find")
+        print(f'uvx, use its absolute path as the command: "command": {json.dumps(uvx)}')
+    else:
+        print("\nuvx is not on PATH: install uv (https://docs.astral.sh/uv/) or use the Docker image.")
+
+
+def _error_line(text: str, rc: int) -> str:
+    """The CLI's ``error:`` line if any (it may print OK lines after it), else its last line."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    errors = [ln for ln in lines if ln.lower().startswith("error")]
+    return ((errors or lines)[-1] if lines else f"rc={rc}")[:300]
 
 
 def _check(report: Report, settings: Settings) -> None:
@@ -98,10 +171,16 @@ def _check(report: Report, settings: Settings) -> None:
 
         rc, out, err = asyncio.run(cli("hosts", "check"))
         if rc == 0:
-            report.ok("config", settings.config_dir or "default config dir (~/.config/hostpilot)")
+            report.ok(
+                "config",
+                os.path.abspath(settings.config_dir)
+                if settings.config_dir
+                else "default config dir (~/.config/hostpilot)",
+            )
         else:
             report.fail(
-                "config", (err or out).strip().splitlines()[-1][:300] if (err or out).strip() else f"rc={rc}"
+                "config",
+                _error_line(err or out, rc) + f" (no config yet? {cli_command()} init)",
             )
         rc, out, err = asyncio.run(cli("hosts", "list", "--json"))
         hosts = [Host.from_json(o) for o in json.loads(out)] if rc == 0 and out.strip() else []
@@ -112,7 +191,9 @@ def _check(report: Report, settings: Settings) -> None:
     policy = Policy(settings.targets, settings.effective_write_targets, settings.allow_write)
     visible = policy.visible(hosts)
     if not hosts:
-        report.warn("inventory", "no hosts (hostpilot hosts add NAME ADDRESS linux|windows)")
+        report.warn(
+            "inventory", f"no hosts (add some with: {cli_command()} hosts add NAME ADDRESS linux|windows)"
+        )
     elif not visible:
         report.fail("inventory", f"--targets '{settings.targets}' matches none of the {len(hosts)} hosts")
     else:
@@ -153,8 +234,7 @@ def run_doctor(settings: Settings) -> int:
     print("\n".join(report.lines))
     print("\nEffective policy:")
     print(json.dumps(settings.policy_summary(), indent=2))
-    print("\nClient config (mcpServers format; see docs/mcp.md for each client):")
-    print(json.dumps(client_config(settings), indent=2))
+    print_client_configs(settings)
     verdict = "OK" if not report.problems else f"{report.problems} problem(s)"
     print(f"\nResult: {verdict}" + (f", {report.warnings} warning(s)" if report.warnings else ""))
     return 1 if report.problems else 0

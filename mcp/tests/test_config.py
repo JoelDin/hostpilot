@@ -95,3 +95,26 @@ def test_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
         main(["--version"])
     assert exc.value.code == 0
     assert capsys.readouterr().out.strip() == "hostpilot-mcp 1.2.0"
+
+
+def test_no_flags_override_env() -> None:
+    """m9: BooleanOptionalAction, so a client config can switch an env default off."""
+    env = {
+        "HOSTPILOT_MCP_ALLOW_WRITE": "1",
+        "HOSTPILOT_MCP_ALLOW_RUN": "1",
+        "HOSTPILOT_MCP_ALLOW_RESTORE_IN_PLACE": "1",
+    }
+    s = parse_settings(["--no-allow-run-command", "--no-allow-restore-in-place"], env)
+    assert s.allow_write and not s.allow_run and not s.allow_restore_in_place
+    s = parse_settings(["--no-allow-write"], {"HOSTPILOT_MCP_ALLOW_WRITE": "1"})
+    assert not s.allow_write
+    assert parse_settings(["--allow-write"], {"HOSTPILOT_MCP_ALLOW_WRITE": "0"}).allow_write
+
+
+def test_allowed_hosts() -> None:
+    """m5: --allowed-hosts / HOSTPILOT_MCP_ALLOWED_HOSTS."""
+    s = parse_settings(["--allowed-hosts", "mcp.lan, 10.0.0.5"], {})
+    assert s.allowed_host_list == ["mcp.lan", "10.0.0.5"]
+    s = parse_settings([], {"HOSTPILOT_MCP_ALLOWED_HOSTS": "a.lan"})
+    assert s.allowed_host_list == ["a.lan"]
+    assert parse_settings([], {}).allowed_host_list == []

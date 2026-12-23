@@ -76,7 +76,8 @@ ENV PATH="/opt/hostpilot/bin:${PATH}" \
     HOME=/home/hostpilot \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    NO_COLOR=1
+    NO_COLOR=1 \
+    HOSTPILOT_IN_CONTAINER=1
 
 # Mount points (no VOLUME instruction on purpose: anonymous volumes would shadow bind mounts
 # and pile up). Defaults the CLI uses for this HOME:

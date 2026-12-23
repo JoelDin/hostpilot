@@ -11,7 +11,7 @@ from mcp import Client
 from mcp.server import MCPServer
 
 from conftest import FakeLog, text_of
-from hostpilot_mcp.sanitize import UNTRUSTED_NOTE
+from hostpilot_mcp.sanitize import NOTICE, UNTRUSTED_NOTE
 from hostpilot_mcp.service import Hostpilot
 
 pytestmark = pytest.mark.anyio
@@ -119,7 +119,10 @@ async def test_annotations(make_server: Factory) -> None:
         "manage_service",
     ):
         assert tools[name].annotations.destructive_hint is True, name
-    assert tools["create_backup"].annotations.destructive_hint is False
+    # create_backup: retention may delete old archives; delete_backups: deleting twice = same end state
+    assert tools["create_backup"].annotations.destructive_hint is True
+    assert tools["delete_backups"].annotations.idempotent_hint is True
+    assert tools["apply_updates"].annotations.idempotent_hint is False
 
 
 async def test_list_hosts(ro_client: Client) -> None:
@@ -137,8 +140,9 @@ async def test_check_status_passes_explicit_hosts(ro_client: Client, fake_log: F
     assert r.structured_content["targets"] == ["web01", "web02"]
     assert r.structured_content["summary"]["ok"] == 2
     assert ["status", "-t", "web01,web02", "--json"] in fake_log.actions()
-    assert text_of(r).startswith(UNTRUSTED_NOTE)
-    json.loads(text_of(r).split("\n", 1)[1])  # the rest of the text block is the JSON
+    assert r.content[0].text == UNTRUSTED_NOTE  # its own block ...
+    assert json.loads(r.content[1].text) == r.structured_content  # ... so the JSON block stays pure JSON
+    assert r.structured_content["notice"] == NOTICE  # and inside structuredContent (M3)
 
 
 async def test_audit_actor_env(ro_client: Client, fake_log: FakeLog) -> None:
@@ -288,6 +292,28 @@ async def test_timeout_is_tool_error(
     async with Client(server) as c:
         r = await c.call_tool("check_status", {"targets": "web01"})
     assert r.is_error and "did not finish within" in text_of(r)
+    # m4: say that only the local side stopped
+    assert "local hostpilot process was stopped" in text_of(r)
+    assert "may still be running there" in text_of(r)
+    assert "confirmation token was used" not in text_of(r)  # read tool: nothing to warn about
+
+
+async def test_write_timeout_warns_token_used(
+    make_server: Factory, fake_log: FakeLog, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """m4: a write that times out after the token was consumed tells the model to check before retrying."""
+    server, _ = make_server(allow_write=True, timeout=1.5, long_timeout=1.5)
+    monkeypatch.setenv("FAKE_HP_SCENARIO", "sleep")
+    monkeypatch.setenv("FAKE_HP_SLEEP_ON_APPLY", "1")
+    monkeypatch.setenv("FAKE_HP_PIDFILE", str(tmp_path / "pids"))
+    args = {"targets": "web01"}
+    async with Client(server) as c:
+        r = await c.call_tool("apply_updates", args)
+        token = r.structured_content["confirmation_token"]
+        r = await c.call_tool("apply_updates", {**args, "confirmation_token": token})
+    assert r.is_error
+    assert "may still be running there" in text_of(r)
+    assert "confirmation token was used: check the hosts (get_history" in text_of(r)
 
 
 async def test_resources_and_prompts(make_server: Factory) -> None:

@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+import anyio
 from mcp.server.mcpserver import (
     AcceptedElicitation,
     CancelledElicitation,
@@ -25,6 +26,7 @@ from hostpilot_mcp.cli_runner import CliNotFoundError, CliResult, CliRunner, Cli
 from hostpilot_mcp.config import Settings
 from hostpilot_mcp.confirm import Confirmation, NotAsked
 from hostpilot_mcp.models import ActionResult, FleetResult, HostResult, Summary
+from hostpilot_mcp.ratelimit import MAX_CLI_RUNS_PER_MINUTE, MAX_WRITE_CALLS_PER_MINUTE, RateLimiter
 from hostpilot_mcp.safety import Host, Policy, TokenManager
 from hostpilot_mcp.sanitize import UNTRUSTED_NOTE, Budget, clean, clean_data, truncate_data, truncate_tail
 
@@ -33,6 +35,28 @@ log = logging.getLogger("hostpilot_mcp")
 # Exit codes of the hostpilot CLI.
 RC_OK, RC_SOME_FAILED, RC_USAGE, RC_NONE_REACHABLE = 0, 1, 2, 3
 MAX_CONCURRENT_RUNS = 4
+# Rate limits (per server process, sliding 60 s window).
+
+# Top-level keys of a per-host CLI element that map to HostResult fields.
+_KNOWN_KEYS = frozenset(
+    {
+        "host",
+        "name",
+        "address",
+        "os",
+        "ok",
+        "status",
+        "rc",
+        "exit_code",
+        "duration_ms",
+        "data",
+        "output",
+        "error",
+        "dry_run",
+        "reboot_required",
+        "rebooted",
+    }
+)
 
 
 def client_name(ctx: Context | None) -> str:
@@ -48,12 +72,16 @@ def client_name(ctx: Context | None) -> str:
 
 
 def to_call_result(model: BaseModel, untrusted: bool = True) -> CallToolResult:
-    """Structured content + a JSON text block (prefixed with the untrusted-data note)."""
+    """Structured content + text blocks: the untrusted-data note, then the serialized JSON.
+
+    The note is also inside the structured result (``notice``), for clients that only pass
+    ``structuredContent`` to the model.
+    """
     data = model.model_dump(mode="json")
-    text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    blocks = [TextContent(type="text", text=json.dumps(data, ensure_ascii=False, separators=(",", ":")))]
     if untrusted:
-        text = f"{UNTRUSTED_NOTE}\n{text}"
-    return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=data)
+        blocks.insert(0, TextContent(type="text", text=UNTRUSTED_NOTE))
+    return CallToolResult(content=list(blocks), structured_content=data)
 
 
 def with_flags(args: Sequence[str], *flags: str) -> list[str]:
@@ -82,7 +110,12 @@ def host_result(obj: Mapping[str, Any], share: int) -> HostResult:
     data_len = len(json.dumps(data, ensure_ascii=False)) if data is not None else 0
     output, dropped_out = truncate_tail(clean(str(obj.get("output") or "")), max(200, share - data_len))
     error, dropped_err = truncate_tail(error, 1000)
-    dropped = dropped_data + dropped_out + dropped_err
+    if output.strip() == error.strip():
+        output = ""  # unreachable hosts repeat the same sentence in both
+    others = {k: v for k, v in obj.items() if k not in _KNOWN_KEYS}
+    extra, dropped_extra = truncate_data(clean_data(others), 1000)
+    reboot_required = obj.get("reboot_required")
+    dropped = dropped_data + dropped_out + dropped_err + dropped_extra
     return HostResult(
         host=clean(str(obj.get("host") or obj.get("target") or obj.get("name") or "")),
         address=clean(str(obj.get("address") or "")),
@@ -94,6 +127,10 @@ def host_result(obj: Mapping[str, Any], share: int) -> HostResult:
         data=data,
         output=output,
         error=error,
+        dry_run=bool(obj.get("dry_run")) or status == "would_run",
+        reboot_required=reboot_required if isinstance(reboot_required, bool) else None,
+        rebooted=bool(obj.get("rebooted")),
+        extra=extra if isinstance(extra, dict) else {},
         truncated=dropped > 0,
         truncated_chars=dropped,
     )
@@ -141,6 +178,8 @@ class Hostpilot:
     tokens: TokenManager = field(default_factory=TokenManager)
     # Rate limit: at most this many hostpilot processes at once (each one may fan out over SSH).
     limiter: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(MAX_CONCURRENT_RUNS))
+    cli_rate: RateLimiter = field(default_factory=lambda: RateLimiter(MAX_CLI_RUNS_PER_MINUTE, 60.0))
+    write_rate: RateLimiter = field(default_factory=lambda: RateLimiter(MAX_WRITE_CALLS_PER_MINUTE, 60.0))
 
     @classmethod
     def from_settings(cls, settings: Settings) -> Hostpilot:
@@ -156,8 +195,11 @@ class Hostpilot:
 
     # ---- running -------------------------------------------------------------------------
 
-    async def run(self, args: Sequence[str], ctx: Context | None, *, long: bool = False) -> CliResult:
+    async def run(
+        self, args: Sequence[str], ctx: Context | None, *, long: bool = False, write: bool = False
+    ) -> CliResult:
         """Run the CLI, map launch failures/timeouts to ToolError and exit code 2 to ToolError."""
+        self.cli_rate.acquire("hostpilot commands")
 
         async def progress(done: int, total: int, message: str) -> None:
             if ctx is not None:
@@ -169,9 +211,18 @@ class Hostpilot:
         try:
             async with self.limiter:
                 res = await self.runner.run(args, timeout=timeout, client=client, on_progress=progress)
-        except (CliNotFoundError, CliTimeoutError) as exc:
+        except CliNotFoundError as exc:
             log.warning("hostpilot %s failed: %s", " ".join(args), exc)
             raise ToolError(str(exc)) from None
+        except CliTimeoutError as exc:
+            log.warning("hostpilot %s failed: %s", " ".join(args), exc)
+            hint = (
+                " The confirmation token was used: check the hosts (get_history, check_status, check_updates) "
+                "before retrying."
+                if write
+                else ""
+            )
+            raise ToolError(f"{exc}{hint}") from None
         # Audit trail on stderr (the CLI also writes its own audit log with actor=mcp).
         log.info(
             "hostpilot %s -> rc=%d in %.1fs (client=%s)",
@@ -187,10 +238,10 @@ class Hostpilot:
         return res
 
     async def run_json(
-        self, args: Sequence[str], ctx: Context | None, *, long: bool = False
+        self, args: Sequence[str], ctx: Context | None, *, long: bool = False, write: bool = False
     ) -> tuple[Any, int]:
         """Run with ``--json`` and parse stdout."""
-        res = await self.run(with_flags(args, "--json"), ctx, long=long)
+        res = await self.run(with_flags(args, "--json"), ctx, long=long, write=write)
         out = res.stdout.strip()
         try:
             return json.loads(out), res.rc
@@ -224,9 +275,13 @@ class Hostpilot:
         results = [host_result(o, share) for o in items]
         return results, sum(r.truncated_chars for r in results)
 
-    def fleet(self, action: str, payload: Any, rc: int) -> FleetResult:
+    async def shape(self, payload: Any) -> tuple[list[HostResult], int]:
+        """:meth:`host_results` on a worker thread (sanitizing big outputs is CPU work)."""
+        return await anyio.to_thread.run_sync(self.host_results, payload)
+
+    async def fleet(self, action: str, payload: Any, rc: int) -> FleetResult:
         """A :class:`FleetResult` from a host-command payload."""
-        hosts, dropped = self.host_results(payload)
+        hosts, dropped = await self.shape(payload)
         summary = summarize(hosts)
         return FleetResult(
             action=action,
@@ -244,7 +299,7 @@ class Hostpilot:
     ) -> CallToolResult:
         """Run a read-only host command on explicit, already-checked host names."""
         payload, rc = await self.run_json([*args, "-t", ",".join(targets)], ctx, long=long)
-        return to_call_result(self.fleet(action, payload, rc))
+        return to_call_result(await self.fleet(action, payload, rc))
 
     # ---- write flow ----------------------------------------------------------------------
 
@@ -256,12 +311,13 @@ class Hostpilot:
         cli_args: Sequence[str],
         what: str,
         ctx: Context | None,
+        backup_ids: Sequence[str] = (),
     ) -> CallToolResult:
         """Step 1 of a write tool: dry run, then a confirmation token. Nothing is executed."""
         payload, rc = await self.run_json(with_flags(cli_args, "--dry-run"), ctx)
-        plan, dropped = self.host_results(payload)
+        plan, dropped = await self.shape(payload)
         summary_line = f"{what} on {len(hosts)} host(s): {', '.join(hosts)}"
-        token = self.tokens.issue(tool, args, hosts, summary_line)
+        token = self.tokens.issue(tool, args, _binding(hosts, backup_ids), summary_line)
         result = ActionResult(
             status="confirmation_required",
             tool=tool,
@@ -273,6 +329,7 @@ class Hostpilot:
             targets=hosts,
             confirmation_token=token,
             expires_in_seconds=self.tokens.ttl,
+            backup_ids=list(backup_ids),
             plan=plan,
             summary=summarize(plan),
             exit_code=rc,
@@ -302,10 +359,11 @@ class Hostpilot:
         *,
         long: bool,
         confirmed_by_user: bool,
+        backup_ids: Sequence[str] = (),
     ) -> CallToolResult:
         """Step 2 of a write tool (token already consumed): run for real with ``--yes``."""
-        payload, rc = await self.run_json(with_flags(cli_args, "--yes"), ctx, long=long)
-        results, dropped = self.host_results(payload)
+        payload, rc = await self.run_json(with_flags(cli_args, "--yes"), ctx, long=long, write=True)
+        results, dropped = await self.shape(payload)
         summary = summarize(results)
         how = (
             "confirmed by the user in the client's dialog"
@@ -318,6 +376,7 @@ class Hostpilot:
                 tool=tool,
                 message=f"Executed ({how}). {describe(summary, rc)}",
                 targets=hosts,
+                backup_ids=list(backup_ids),
                 hosts=results,
                 summary=summary,
                 exit_code=rc,
@@ -337,23 +396,34 @@ class Hostpilot:
         confirmation: ElicitationResult[Confirmation] | None,
         *,
         long: bool = False,
+        backup_ids: Sequence[str] = (),
     ) -> CallToolResult:
         """The plan -> confirm -> apply flow shared by every state-changing tool.
 
         ``args`` are the tool's own arguments (including ``confirmation_token``); ``hosts`` the
-        resolved, policy-checked host names; ``confirmation`` the resolver's outcome.
+        resolved, policy-checked host names; ``backup_ids`` concrete backups resolved at plan
+        time (bound into the token too); ``confirmation`` the resolver's outcome.
         """
+        self.write_rate.acquire("state-changing tool calls")
         token = str(args.get("confirmation_token") or "")
         if not token:
-            return await self.plan(tool, args, hosts, cli_args, what, ctx)
-        self.tokens.check(tool, args, hosts, token)
+            return await self.plan(tool, args, hosts, cli_args, what, ctx, backup_ids)
+        bound = _binding(hosts, backup_ids)
+        self.tokens.check(tool, args, bound, token)
         asked = isinstance(confirmation, AcceptedElicitation) and not isinstance(confirmation.data, NotAsked)
         declined = isinstance(confirmation, DeclinedElicitation | CancelledElicitation) or (
             asked and isinstance(confirmation, AcceptedElicitation) and not confirmation.data.confirm
         )
-        self.tokens.consume(tool, args, hosts, token)
+        self.tokens.consume(tool, args, bound, token)
         if declined:
             log.info("%s: the user declined the confirmation dialog", tool)
             return self.cancelled(tool, hosts, "the user declined the confirmation")
         log.info("%s: executing on %s", tool, ",".join(hosts))
-        return await self.execute(tool, hosts, cli_args, ctx, long=long, confirmed_by_user=asked)
+        return await self.execute(
+            tool, hosts, cli_args, ctx, long=long, confirmed_by_user=asked, backup_ids=backup_ids
+        )
+
+
+def _binding(hosts: Sequence[str], backup_ids: Sequence[str]) -> list[str]:
+    """What a token is bound to besides the arguments: the hosts and the concrete backup ids."""
+    return [*hosts, *(f"backup:{b}" for b in backup_ids)]

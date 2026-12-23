@@ -144,6 +144,7 @@ def host_entry(h: dict, dry: bool, data: object = None, output: str = "") -> dic
             "data": None,
             "output": f"[dry-run] would run on {h['name']}",
             "error": "",
+            "dry_run": True,
         }
     return {
         **base,
@@ -230,7 +231,10 @@ def main() -> None:
         die("no command")
     if scenario == "usage_error" and argv[:2] != ["hosts", "list"]:
         die("option --frobnicate is not valid for 'status'")
-    if scenario == "sleep" and argv[:2] != ["hosts", "list"]:
+    sleep_here = argv[:2] != ["hosts", "list"] and not (
+        os.environ.get("FAKE_HP_SLEEP_ON_APPLY") and "--yes" not in argv
+    )
+    if scenario == "sleep" and sleep_here:
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         pidfile = os.environ.get("FAKE_HP_PIDFILE")
         if pidfile:
@@ -256,13 +260,15 @@ def main() -> None:
     if "--json" not in argv:
         die("this fake only speaks --json")
     if cmd == "history":
-        print(json.dumps(HISTORY[-int(option(argv, "--lines") or 20) :]))
+        history = json.loads(os.environ.get("FAKE_HP_HISTORY_JSON", "null")) or HISTORY
+        print(json.dumps(history[-int(option(argv, "--lines") or 20) :]))
         return
     if cmd == "backup":
         sub = argv[1]
         if sub == "list":
             names = {h["name"] for h in targets(argv)}
-            print(json.dumps([b for b in BACKUPS if b["host"] in names]))
+            extra = json.loads(os.environ.get("FAKE_HP_EXTRA_BACKUPS_JSON", "[]"))  # created "later"
+            print(json.dumps([b for b in BACKUPS + extra if b["host"] in names]))
             return
         if sub == "verify":
             ids = [a for a in argv[2:] if not a.startswith("-")]
@@ -271,19 +277,12 @@ def main() -> None:
         if sub == "restore":
             if not (dry or "--yes" in argv):
                 die("restore needs --yes without a terminal")
-            print(
-                json.dumps(
-                    {
-                        "id": argv[2],
-                        "target": option(argv, "--target") or "",
-                        "destination": option(argv, "--to") or "/",
-                        "ok": True,
-                        "status": "would_run" if dry else "ok",
-                        "output": "restored",
-                        "error": "",
-                    }
-                )
-            )
+            # Like the real CLI: the per-host element plus id/target/destination.
+            tname = option(argv, "--target") or argv[2].split("_")[0]
+            host = next(h for h in INVENTORY if h["name"] == tname)
+            entry = host_entry(host, dry, None, "restored")
+            entry |= {"id": argv[2], "target": tname, "destination": option(argv, "--to") or "/"}
+            print(json.dumps(entry))
             return
         if sub == "delete":
             ids = [a for a in argv[2:] if not a.startswith("-")]
@@ -329,7 +328,12 @@ def main() -> None:
         data, output = data_for(argv, h)
         if scenario == "big_output":
             data, output = None, "\x1b[31mRED\x1b[0m line\r\n" * 20000
-        results.append(host_entry(h, dry, data, output))
+        entry = host_entry(h, dry, data, output)
+        if argv[:2] == ["update", "apply"]:  # RUN_JSON_REBOOT=1 in the real CLI
+            needs = None if dry or not entry["ok"] else h["name"].endswith("2")
+            rebooted = "--reboot" in argv or (needs is True and "--reboot-if-required" in argv)
+            entry |= {"reboot_required": needs, "rebooted": rebooted and entry["ok"] and not dry}
+        results.append(entry)
     progress(hosts, results)
     finish(results)
 

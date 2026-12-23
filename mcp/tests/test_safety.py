@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
@@ -10,6 +12,8 @@ from hostpilot_mcp.safety import (
     Policy,
     TargetError,
     TokenManager,
+    normalize_destination,
+    resolve_backup_ref,
     resolve_targets,
     validate_backup_id,
     validate_service_name,
@@ -106,7 +110,7 @@ def test_token_rejections() -> None:
         tm.check("shutdown_hosts", args, ["web01", "web02"], tok)
     with pytest.raises(ToolError, match="arguments differ"):
         tm.check("reboot_hosts", {"targets": "web01"}, ["web01", "web02"], tok)
-    with pytest.raises(ToolError, match="hosts changed"):
+    with pytest.raises(ToolError, match="hosts or backups changed"):
         tm.check("reboot_hosts", args, ["web01", "web02", "web03"], tok)
     with pytest.raises(ToolError, match="invalid"):
         tm.check("reboot_hosts", args, ["web01", "web02"], "garbage")
@@ -138,3 +142,124 @@ def test_validators() -> None:
     for bad in ("/etc/passwd", "../x", "-x", "a b", "C:\\x"):
         with pytest.raises(ToolError):
             validate_backup_id(bad)
+
+
+# ---------------------------------------------------------------- B2: restore destinations
+
+
+@pytest.mark.parametrize(
+    ("dest", "expected"),
+    [
+        ("/root/restore", "/root/restore"),
+        ("/tmp/hp-restore/", "/tmp/hp-restore"),
+        ("//srv///restore//x", "/srv/restore/x"),
+        ("/var/tmp/r", "/var/tmp/r"),
+    ],
+)
+def test_posix_destination_ok(dest: str, expected: str) -> None:
+    d = normalize_destination(dest, windows=False)
+    assert d == expected and not d.is_root
+
+
+@pytest.mark.parametrize("dest", ["/", "//", "///", "/./", "/."])
+def test_posix_root_forms_are_root(dest: str) -> None:
+    """Every spelling of / is in place (the review's bypasses: '/./' and '//' passed as staging dirs)."""
+    if dest in ("/./", "/."):
+        with pytest.raises(ToolError, match=r"'\.' or '\.\.'"):
+            normalize_destination(dest, windows=False)
+        return
+    assert normalize_destination(dest, windows=False).is_root
+
+
+@pytest.mark.parametrize(
+    ("dest", "needle"),
+    [
+        ("", "empty"),
+        ("   ", "empty"),
+        ("rel/dir", "absolute"),
+        ("./x", "absolute"),
+        ("~/x", "absolute"),
+        ("/tmp/..", "'..'"),
+        ("/a/../etc", "'..'"),
+        ("/tmp/./x", "'.'"),
+        ("/tmp", "top-level"),
+        ("/etc", "top-level"),
+        ("/proc/1/root", "/proc"),
+        ("/sys/kernel", "/sys"),
+        ("/dev/shm/x", "/dev"),
+        ("/run/x", "/run"),
+        ("/tmp/x\n/etc", "control"),
+        ("C:\\restore", "absolute"),  # a Windows path for a Linux target
+    ],
+)
+def test_posix_destination_refused(dest: str, needle: str) -> None:
+    with pytest.raises(ToolError, match=re.escape(needle)):
+        normalize_destination(dest, windows=False)
+
+
+@pytest.mark.parametrize(
+    ("dest", "expected"),
+    [
+        ("C:\\restore", "C:\\restore"),
+        ("c:/restore/web01", "C:\\restore\\web01"),
+        ("D:\\hp\\\\staging\\", "D:\\hp\\staging"),
+    ],
+)
+def test_windows_destination_ok(dest: str, expected: str) -> None:
+    d = normalize_destination(dest, windows=True)
+    assert d == expected and not d.is_root
+
+
+@pytest.mark.parametrize("dest", ["C:\\", "C:/", "c:\\\\"])
+def test_windows_root_forms_are_root(dest: str) -> None:
+    assert normalize_destination(dest, windows=True).is_root
+
+
+@pytest.mark.parametrize(
+    "dest",
+    [
+        "C:\\.",  # the review's bypass: C:\. is C:\
+        "C:\\restore\\..",
+        "C:\\..\\x",
+        "\\\\?\\C:\\",  # verbatim path to the root
+        "\\\\?\\C:\\restore",
+        "\\\\.\\C:\\restore",
+        "\\\\server\\share\\x",
+        "//server/share/x",
+        "\\restore",  # drive-relative
+        "C:restore",  # relative to the cwd of drive C
+        "C:",  # the cwd of drive C, not its root
+        "restore",
+        "C:\\Windows",
+        "c:\\windows\\system32",
+        "C:\\Windows.",  # trailing dot = C:\Windows
+        "C:\\Windows \\x",  # trailing space = C:\Windows
+        "C:\\Program Files\\x",
+        "C:\\Program Files (x86)\\x",
+        "C:\\ProgramData\\x",
+        "C:\\restore\\x.",
+        "C:\\restore\x00",
+    ],
+)
+def test_windows_destination_refused(dest: str) -> None:
+    with pytest.raises(ToolError):
+        normalize_destination(dest, windows=True)
+
+
+# ---------------------------------------------------------------- m1: concrete backup ids
+
+INDEX = [
+    {"id": "web01_20261201-020000", "host": "web01", "created": "2026-12-01T02:00:00+0000"},
+    {"id": "web01_20261202-020000", "host": "web01", "created": "2026-12-02T02:00:00+0000"},
+    {"id": "db01_20261201-020000", "host": "db01", "created": "2026-12-01T02:00:00+0000"},
+]
+
+
+def test_resolve_backup_ref() -> None:
+    assert resolve_backup_ref("web01_20261201-020000", INDEX) == ("web01_20261201-020000", "web01")
+    assert resolve_backup_ref("web01:latest", INDEX) == ("web01_20261202-020000", "web01")
+    assert resolve_backup_ref("db01", INDEX) == ("db01_20261201-020000", "db01")
+    with pytest.raises(ToolError, match="unknown backup"):
+        resolve_backup_ref("web03:latest", INDEX)
+    with pytest.raises(ToolError, match="unknown backup"):
+        resolve_backup_ref("web01_20990101-000000", INDEX)

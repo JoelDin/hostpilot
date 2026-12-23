@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from typing import Any
 
@@ -256,7 +257,7 @@ async def test_backup_write_tools(make_server: Factory, fake_log: FakeLog) -> No
         token = (await c.call_tool("create_backup", args)).structured_content["confirmation_token"]
         r = await c.call_tool("create_backup", {**args, "confirmation_token": token})
         assert r.structured_content["status"] == "executed"
-        args = {"targets": "web02", "reboot_after_update": True}
+        args = {"targets": "web02", "reboot_if_required": True}
         token = (await c.call_tool("apply_updates", args)).structured_content["confirmation_token"]
         r = await c.call_tool("apply_updates", {**args, "confirmation_token": token})
         assert r.structured_content["status"] == "executed"
@@ -264,4 +265,166 @@ async def test_backup_write_tools(make_server: Factory, fake_log: FakeLog) -> No
     assert ["backup", "delete", "web01_20261201-020000", "--yes", "--json"] in acts
     assert ["backup", "prune", "-t", "web01", "--keep", "3", "--yes", "--json"] in acts
     assert ["backup", "create", "-t", "web02", "--paths", "/etc /srv", "--yes", "--json"] in acts
-    assert ["update", "apply", "-t", "web02", "--reboot", "--yes", "--json"] in acts
+    assert ["update", "apply", "-t", "web02", "--reboot-if-required", "--yes", "--json"] in acts
+
+
+async def _plan_and_apply(c: Client, tool: str, args: dict[str, Any]) -> tuple[Any, Any]:
+    """Plan, then apply with the token; returns (plan, result) structured contents."""
+    r = await c.call_tool(tool, args)
+    plan = r.structured_content
+    assert plan["status"] == "confirmation_required", text_of(r)
+    r = await c.call_tool(tool, {**args, "confirmation_token": plan["confirmation_token"]})
+    assert not r.is_error, text_of(r)
+    return plan, r.structured_content
+
+
+async def test_apply_updates_reboot_if_required(make_server: Factory, fake_log: FakeLog) -> None:
+    """B1: reboot_if_required maps to --reboot-if-required and the per-host reboot fields survive."""
+    server, _ = make_server(allow_write=True)
+    async with Client(server) as c:
+        r = await c.call_tool("apply_updates", {"targets": "web01,web02", "reboot_if_required": True})
+        sc = r.structured_content
+        assert "REBOOT the hosts that require it" in sc["message"]
+        assert all(p["dry_run"] and p["reboot_required"] is None for p in sc["plan"])
+        _, sc = await _plan_and_apply(
+            c, "apply_updates", {"targets": "web01,web02", "reboot_if_required": True}
+        )
+        by_host = {h["host"]: h for h in sc["hosts"]}
+        assert by_host["web01"]["reboot_required"] is False and by_host["web01"]["rebooted"] is False
+        assert by_host["web02"]["reboot_required"] is True and by_host["web02"]["rebooted"] is True
+        assert not by_host["web02"]["dry_run"]
+        _, sc = await _plan_and_apply(c, "apply_updates", {"targets": "web02"})
+        assert sc["hosts"][0]["reboot_required"] is True and sc["hosts"][0]["rebooted"] is False
+    acts = [a for a in fake_log.actions() if a[:2] == ["update", "apply"]]
+    assert ["update", "apply", "-t", "web01,web02", "--reboot-if-required", "--yes", "--json"] in acts
+    assert ["update", "apply", "-t", "web02", "--yes", "--json"] in acts
+    assert not any("--reboot" in a for a in acts)  # never the unconditional reboot
+
+
+WIN_BACKUP = {
+    "id": "win01_20261201-020000",
+    "host": "win01",
+    "os": "windows",
+    "created": "2026-12-01T02:00:00+0000",
+    "size": 1,
+    "method": "zip",
+    "verified": "yes",
+    "path": "/data/backups/win01/win01_20261201-020000.tar.gz",
+}
+
+
+@pytest.fixture
+def win_backup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_HP_EXTRA_BACKUPS_JSON", json.dumps([WIN_BACKUP]))
+
+
+async def test_restore_refuses_other_os(make_server: Factory, fake_log: FakeLog, win_backup: None) -> None:
+    server, _ = make_server(allow_write=True)
+    async with Client(server) as c:
+        r = await c.call_tool(
+            "restore_backup",
+            {"backup_id": "web01_20261201-020000", "target_host": "win01", "destination": "C:\\restore"},
+        )
+    assert r.is_error and "is a linux backup; win01 is windows" in text_of(r)
+    assert fake_log.actions() == [["backup", "list", "--json"]]
+
+
+@pytest.mark.parametrize(
+    ("target", "destination"),
+    [
+        ("web01", "/./"),
+        ("web01", "//"),
+        ("web01", "///"),
+        ("web01", "/tmp/.."),
+        ("web01", "/tmp"),
+        ("web01", "/proc/1/root"),
+        ("win01", "C:\\."),
+        ("win01", "C:/"),
+        ("win01", "C:\\"),
+        ("win01", "\\\\?\\C:\\"),
+        ("win01", "\\\\server\\share\\x"),
+        ("win01", "C:\\Windows\\.."),
+    ],
+)
+async def test_restore_destination_bypasses_refused(
+    make_server: Factory, fake_log: FakeLog, win_backup: None, target: str, destination: str
+) -> None:
+    """B2: no spelling of / or C:\\ (or of a system dir) gets past the staging-dir rule."""
+    server, _ = make_server(allow_write=True)
+    async with Client(server) as c:
+        r = await c.call_tool("restore_backup", {"backup_id": f"{target}:latest", "destination": destination})
+        assert r.is_error, r.structured_content
+        assert "destination" in text_of(r) or "in-place restores" in text_of(r), text_of(r)
+    assert fake_log.actions() == [["backup", "list", "--json"]]  # nothing was even planned
+
+
+async def test_restore_normalized_destination_and_result_fields(
+    make_server: Factory, fake_log: FakeLog, win_backup: None
+) -> None:
+    """B2 + B1: the CLI gets the normalized path; id/target/destination come back in extra."""
+    server, _ = make_server(allow_write=True)
+    async with Client(server) as c:
+        _, sc = await _plan_and_apply(
+            c, "restore_backup", {"backup_id": "web01:latest", "destination": "//root//restore/"}
+        )
+        assert sc["backup_ids"] == ["web01_20261201-020000"]
+        host = sc["hosts"][0]
+        assert host["host"] == "web01" and host["status"] == "ok"
+        assert host["extra"] == {
+            "id": "web01_20261201-020000",
+            "target": "web01",
+            "destination": "/root/restore",
+        }
+        # m11: cross-host restores are allowed, and the plan says so
+        plan, _ = await _plan_and_apply(
+            c,
+            "restore_backup",
+            {"backup_id": "web01_20261201-020000", "target_host": "web02", "destination": "/root/r"},
+        )
+        assert "a backup of web01, restored onto another host" in plan["message"]
+        await _plan_and_apply(
+            c, "restore_backup", {"backup_id": "win01:latest", "destination": "c:/restore/"}
+        )
+    restores = [a[2:7] for a in fake_log.actions() if a[:2] == ["backup", "restore"] and "--yes" in a]
+    assert restores == [
+        ["web01_20261201-020000", "--target", "web01", "--to", "/root/restore"],
+        ["web01_20261201-020000", "--target", "web02", "--to", "/root/r"],
+        ["win01_20261201-020000", "--target", "win01", "--to", "C:\\restore"],
+    ]
+
+
+NEWER = [
+    {
+        "id": "web01_20261215-020000",
+        "host": "web01",
+        "os": "linux",
+        "created": "2026-12-15T02:00:00+0000",
+        "size": 1,
+        "method": "tar",
+        "verified": "yes",
+        "path": "/data/backups/web01/web01_20261215-020000.tar.gz",
+    }
+]
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("restore_backup", {"backup_id": "web01:latest", "destination": "/root/restore"}),
+        ("delete_backups", {"backup_ids": ["web01:latest"]}),
+    ],
+)
+async def test_latest_is_bound_at_plan_time(
+    make_server: Factory, fake_log: FakeLog, monkeypatch: pytest.MonkeyPatch, tool: str, args: dict[str, Any]
+) -> None:
+    """m1: a backup created between plan and apply makes the token invalid instead of switching ids."""
+    server, _ = make_server(allow_write=True)
+    async with Client(server) as c:
+        r = await c.call_tool(tool, args)
+        token = r.structured_content["confirmation_token"]
+        assert "web01_20261201-020000" in r.structured_content["message"]
+        monkeypatch.setenv("FAKE_HP_EXTRA_BACKUPS_JSON", json.dumps(NEWER))
+        r = await c.call_tool(tool, {**args, "confirmation_token": token})
+        assert r.is_error and "backups changed since the plan" in text_of(r)
+    assert not [a for a in fake_log.actions() if "--yes" in a]
+    assert not any("web01_20261215-020000" in a for a in fake_log.actions())

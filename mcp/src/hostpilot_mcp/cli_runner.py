@@ -208,19 +208,61 @@ def find_hostpilot(explicit: str = "") -> Path:
     )
 
 
+@functools.cache
+def _wslpath_tool(path: str) -> str:
+    """Ask WSL itself (``wsl.exe wslpath -a``), which honours a custom automount root."""
+    wsl = shutil.which("wsl.exe") or shutil.which("wsl")
+    if not wsl:
+        return ""
+    try:
+        out = subprocess.run(
+            [wsl, "wslpath", "-a", path],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
 def _wsl_path(path: Path) -> str:
-    """``C:\\x\\y`` -> ``/mnt/c/x/y`` (WSL default automount)."""
+    """``C:\\x\\y`` -> its WSL path (``wslpath -a``, else the default ``/mnt/c/x/y`` automount)."""
     s = str(path)
+    if IS_WINDOWS:
+        translated = _wslpath_tool(s)
+        if translated:
+            return translated
     m = re.match(r"^([A-Za-z]):[\\/](.*)$", s)
     if not m:
         return s.replace("\\", "/")
     return f"/mnt/{m.group(1).lower()}/{m.group(2).replace(chr(92), '/')}"
 
 
+def is_server_setting(name: str) -> bool:
+    """MCP server settings and secrets (e.g. the HTTP bearer token) never reach the CLI."""
+    return name.upper().startswith("HOSTPILOT_MCP_") or name.upper() in ("HOSTPILOT_BIN", "HOSTPILOT_BASH")
+
+
+def child_env(base: Mapping[str, str]) -> dict[str, str]:
+    """A copy of ``base`` without the MCP server's own settings and secrets."""
+    return {k: v for k, v in base.items() if not is_server_setting(k)}
+
+
+def git_bash_env(env: dict[str, str]) -> None:
+    """Git Bash (MSYS2) globs unquoted ``*?[`` words and rewrites /path arguments: disable both."""
+    env["MSYS"] = " ".join(filter(None, [env.get("MSYS", ""), "noglob"]))
+    env["MSYS2_ARG_CONV_EXCL"] = "*"
+
+
 def forward_to_wsl(env: dict[str, str]) -> None:
     """WSL only sees the Windows env vars listed in WSLENV: forward NO_COLOR/TERM and HOSTPILOT_*."""
     names = [
-        k for k in env if k in ("NO_COLOR", "TERM") or (k.startswith("HOSTPILOT_") and k != "HOSTPILOT_BIN")
+        k
+        for k in env
+        if k in ("NO_COLOR", "TERM") or (k.startswith("HOSTPILOT_") and not is_server_setting(k))
     ]
     spec = [f"{n}/p" if n in ("HOSTPILOT_CONFIG_DIR", "HOSTPILOT_DATA_DIR") else n for n in names]
     env["WSLENV"] = ":".join(filter(None, [env.get("WSLENV", ""), *spec]))
@@ -288,7 +330,7 @@ class CliRunner:
 
     def build_env(self, client: str = "") -> dict[str, str]:
         """Environment for a run: no colors, actor tagging for the audit log, forced progress."""
-        env = dict(os.environ)
+        env = child_env(os.environ)
         env.update(self.extra_env)
         env.update({"NO_COLOR": "1", "HOSTPILOT_ACTOR": "mcp", "HOSTPILOT_PROGRESS": "1", "TERM": "dumb"})
         if client:
@@ -301,6 +343,8 @@ class CliRunner:
             if bash and bash.kind == "gitbash":
                 config_dir = config_dir.replace("\\", "/")
             env["HOSTPILOT_CONFIG_DIR"] = config_dir
+        if bash and bash.kind == "gitbash":
+            git_bash_env(env)
         if bash and bash.kind == "wsl":
             forward_to_wsl(env)
         return env
@@ -381,12 +425,18 @@ class CliRunner:
         except TimeoutError:
             await _kill_tree(proc)
             raise CliTimeoutError(
-                f"hostpilot did not finish within {timeout:.0f}s and was stopped "
-                "(raise HOSTPILOT_MCP_TIMEOUT / HOSTPILOT_MCP_LONG_TIMEOUT if hosts are just slow)"
+                f"hostpilot did not finish within {timeout:.0f}s. The local hostpilot process was stopped, "
+                "but commands already started on the hosts may still be running there. "
+                "(Raise HOSTPILOT_MCP_TIMEOUT / HOSTPILOT_MCP_LONG_TIMEOUT if the hosts are just slow.)"
             ) from None
         except BaseException:
             # MCP cancellation (anyio cancel scope) or any other failure: never leave orphans.
             await _kill_tree(proc)
+            log.warning(
+                "hostpilot %s was cancelled: the local process was stopped, but commands already started "
+                "on the hosts may still be running there",
+                " ".join(args),
+            )
             raise
         return CliResult(argv, rc, stdout_b.decode("utf-8", "replace"), "".join(stderr_chunks), progress)
 

@@ -31,7 +31,9 @@ class Confirmation(BaseModel):
     """The form shown to the user."""
 
     confirm: bool = Field(
-        default=False, title="Run it", description="Check to run exactly the plan described above"
+        default=False,
+        title="Yes, run exactly this plan",
+        description="Tick this box and accept to run the plan. Leaving it unticked (or declining) cancels it.",
     )
 
 
@@ -67,7 +69,8 @@ def make_confirm_resolver(tool: str, tokens: TokenManager) -> Callable[..., Any]
         if record is None or not client_supports_elicitation(ctx):
             return NotAsked()  # the tool body reports the precise token error, if any
         return Elicit(
-            f"An AI assistant wants to run this through hostpilot:\n\n{record.summary}\n\nAllow it?",
+            f"An AI assistant wants to run this through hostpilot:\n\n{record.summary}\n\n"
+            "Tick 'Yes, run exactly this plan' and accept to run it. Anything else cancels it.",
             Confirmation,
         )
 
