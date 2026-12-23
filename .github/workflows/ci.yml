@@ -14,7 +14,7 @@ jobs:
     name: Lint (shellcheck + PowerShell parse)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: ShellCheck
         run: |
@@ -57,7 +57,7 @@ jobs:
       - name: Keep LF line endings (Windows)
         if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Install a bash >= 4.4 (macOS)
         if: runner.os == 'macOS'
         run: |
@@ -78,7 +78,7 @@ jobs:
     runs-on: ubuntu-latest
     # no 'needs: unit': a best-effort failure on macOS/Windows must not hide the lab results
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Start lab
         run: tests/lab/lab.sh up
       - name: Check that pwsh is available (Windows bootstrap tests)

@@ -32,7 +32,7 @@ jobs:
         with:
           ref: ${{ env.TAG }}
 
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2
 
       - name: Check that the tag matches every version string
         run: |
