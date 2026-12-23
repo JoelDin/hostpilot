@@ -3,7 +3,8 @@
 #
 #   $DATA_DIR/logs/YYYY-mm-dd/HHMMSS_<action>.log   full output of one invocation
 #   $DATA_DIR/logs/audit.log                        one line per invocation:
-#     <ISO time> user=U action=A targets=T result=R rc=N [actor=X [client=Y]] log=PATH
+#     <ISO time> user=U action=A targets=T result=R rc=N [ids=I,...] [actor=X [client=Y]] log=PATH
+#   ids= lists the backups a backup-verify / backup-delete worked on (HP_LOG_IDS).
 #   actor/client come from HOSTPILOT_ACTOR / HOSTPILOT_ACTOR_CLIENT (e.g. the MCP server sets
 #   actor=mcp client=<assistant>); log= is always last (the path may contain spaces).
 # Passwords are never written: nothing secret is ever passed to these functions.
@@ -11,6 +12,7 @@
 HP_LOG_FILE=''
 HP_LOG_ACTION=''
 HP_LOG_TARGETS=''
+HP_LOG_IDS=''      # optional: comma separated backup ids, for the audit line (ids=)
 
 log_dir() { printf '%s/logs' "${CFG[DATA_DIR]}"; }
 
@@ -21,6 +23,7 @@ log_begin() {
     HP_LOG_ACTION=$action
     HP_LOG_TARGETS=$targets
     HP_LOG_FILE=''
+    HP_LOG_IDS=''
     [[ $DRY_RUN -eq 1 ]] && return 0
     dir="$(log_dir)/$(hp_date)"
     if ! mkdir -p "$dir" 2>/dev/null; then
@@ -67,7 +70,9 @@ log_end() {
     fi
     audit="$(log_dir)/audit.log"
     mkdir -p "$(log_dir)" 2>/dev/null || return 0
-    local who='' actor client
+    local who='' actor client ids
+    ids=${HP_LOG_IDS//[^A-Za-z0-9._:,-]/_}
+    [[ -n $ids ]] && who+=" ids=$ids"
     actor=$(hp_actor) client=$(hp_actor_client)
     [[ -n $actor ]] && who+=" actor=$actor"
     [[ -n $client ]] && who+=" client=$client"
@@ -95,13 +100,13 @@ _log_result_text() {
 
 # Parse audit lines (stdin) into the _AH_* arrays (one entry per line, same index).
 _AH_TIME=() _AH_USER=() _AH_ACTOR=() _AH_CLIENT=() _AH_ACTION=() _AH_TARGETS=() _AH_RESULT=()
-_AH_RC=() _AH_LOG=()
+_AH_RC=() _AH_LOG=() _AH_IDS=()
 _log_parse_audit() {
     local line k v rest
     local -A f
     local -a words
     _AH_TIME=() _AH_USER=() _AH_ACTOR=() _AH_CLIENT=() _AH_ACTION=() _AH_TARGETS=() _AH_RESULT=()
-    _AH_RC=() _AH_LOG=()
+    _AH_RC=() _AH_LOG=() _AH_IDS=()
     while IFS= read -r line; do
         line=${line%$'\r'}
         [[ -n $line ]] || continue
@@ -127,18 +132,20 @@ _log_parse_audit() {
         _AH_RESULT+=("${f[result]:-}")
         _AH_RC+=("${f[rc]:-}")
         _AH_LOG+=("${f[log]:-}")
+        _AH_IDS+=("${f[ids]:-}")
     done
 }
 
 # The last N audit records as a JSON array (oldest first):
 #   [{"time":"2026-12-20T19:48:29+0100","user":"me","actor":"mcp","client":"claude-code",
 #     "action":"update-check","targets":["web01","web02"],"result":"2ok/0failed/0unreachable",
-#     "ok":2,"failed":0,"unreachable":0,"rc":0,"log":"/path/run.log"}]
+#     "ok":2,"failed":0,"unreachable":0,"rc":0,"ids":[],"log":"/path/run.log"}]
+# ids: the backup ids of a backup-verify / backup-delete record ([] otherwise).
 # actor/client are "" when not set; ok/failed/unreachable are 0 unless the result is
 # "Nok/Nfailed/Nunreachable" ("Ndeleted" counts as N ok); rc is null when not a number.
 _log_history_json() {
-    local i k first=1 t ok fa un rc log
-    local -a tg
+    local i k first=1 t ok fa un rc log ids
+    local -a tg ia
     printf '['
     for i in "${!_AH_TIME[@]}"; do
         ((first)) || printf ','
@@ -157,12 +164,15 @@ _log_history_json() {
         fi
         t=''
         for k in "${tg[@]}"; do t+="${t:+,}$(hp_json_str "$k")"; done
+        ia=() ids=''
+        [[ -n ${_AH_IDS[i]:-} ]] && IFS=',' read -r -a ia <<<"${_AH_IDS[i]}"
+        for k in "${ia[@]}"; do [[ -n $k ]] && ids+="${ids:+,}$(hp_json_str "$k")"; done
         log=${_AH_LOG[i]}
         [[ $log == - ]] && log=''
-        printf '{"time":%s,"user":%s,"actor":%s,"client":%s,"action":%s,"targets":[%s],"result":%s,"ok":%d,"failed":%d,"unreachable":%d,"rc":%s,"log":%s}' \
+        printf '{"time":%s,"user":%s,"actor":%s,"client":%s,"action":%s,"targets":[%s],"result":%s,"ok":%d,"failed":%d,"unreachable":%d,"rc":%s,"ids":[%s],"log":%s}' \
             "$(hp_json_str "${_AH_TIME[i]}")" "$(hp_json_str "${_AH_USER[i]}")" "$(hp_json_str "${_AH_ACTOR[i]}")" \
             "$(hp_json_str "${_AH_CLIENT[i]}")" "$(hp_json_str "${_AH_ACTION[i]}")" "$t" \
-            "$(hp_json_str "${_AH_RESULT[i]}")" "$((10#$ok))" "$((10#$fa))" "$((10#$un))" "$rc" "$(hp_json_str "$log")"
+            "$(hp_json_str "${_AH_RESULT[i]}")" "$((10#$ok))" "$((10#$fa))" "$((10#$un))" "$rc" "$ids" "$(hp_json_str "$log")"
     done
     printf ']\n'
 }

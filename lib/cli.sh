@@ -53,6 +53,7 @@ JSON OUTPUT (--json): commands that act on hosts print ONE array, one object per
   --dry-run every host is "would_run" and output says exactly what would run.
 
 Environment: HOSTPILOT_PROGRESS=1 progress lines on stderr even without a terminal,
+  HOSTPILOT_VERBOSE=1 the full ssh/scp command lines in --dry-run plans,
   HOSTPILOT_ACTOR / HOSTPILOT_ACTOR_CLIENT recorded in the audit log (actor=, client=),
   HOSTPILOT_CONFIG_DIR, HOSTPILOT_<SETTING>, NO_COLOR.
 

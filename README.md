@@ -8,7 +8,7 @@
 
 **Agentless fleet management for Linux and Windows servers over plain SSH, with a built-in MCP server so your AI assistant can check on them too.**
 
-hostpilot is a small Bash tool for sysadmins and small IT teams. From one Linux machine it lets you check, monitor, update, reboot, back up and run commands on many servers at once. The servers can be Linux or Windows, and nothing is installed on them: they only need an SSH server.
+hostpilot is a small Bash tool for sysadmins and small IT teams. From one admin machine (Linux, macOS or Windows) it lets you check, monitor, update, reboot, back up and run commands on many servers at once. The servers can be Linux or Windows, and nothing is installed on them: they only need an SSH server.
 
 It has three front-ends over the same engine:
 

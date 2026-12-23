@@ -480,6 +480,6 @@ action_run_argv() {
     for a in "${argv[@]:1}"; do win+=" $(_ps_quote "$a")"; done
     ACT_SUDO=$sudo
     ACT_CMD=$(hp_shquote_args "${argv[@]}")
-    ACT_CMD_WIN="& '${argv[0]//\'/\'\'}'$win"
+    ACT_CMD_WIN="& '$(_ps_sq "${argv[0]}")'$win"
     engine_run run "$(_run_desc "$sudo" "$@")" 1 _ph_run "$@"
 }
