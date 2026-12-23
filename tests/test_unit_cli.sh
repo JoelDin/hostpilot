@@ -154,7 +154,8 @@ test_works_through_symlink() {
     use_config "$(make_fixture)"
     local d
     d="$(new_tmp)"
-    ln -s "$HOSTPILOT" "$d/hp-link"
+    t_symlink "$HOSTPILOT" "$d/hp-link" ||
+        skip "cannot create a real symlink here (Git Bash makes copies without developer mode)"
     OUT="$(NO_COLOR=1 "$d/hp-link" version 2>&1)"
     RC=$?
     assert_rc 0 "running through a symlink"
@@ -166,6 +167,8 @@ test_works_through_symlink() {
 
 test_secrets_file_must_be_private() {
     require_core
+    # Same skip as config_load_secrets: NTFS has no Unix modes, Git Bash only emulates them.
+    [[ "$_T_OS" == windows ]] && skip "file modes are emulated on Git Bash: the secrets mode check is skipped there by design"
     local d port
     d="$(make_fixture)"
     use_config "$d"

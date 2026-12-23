@@ -17,7 +17,7 @@ hp_src() {
 test_timeout_wrapper_both_paths() {
     require_core
     local mode
-    # '' = the tool found on this system; x = force the pure bash watchdog
+    # auto = the tool found on this system; bash = force the pure bash watchdog
     for mode in auto bash; do
         local force=:
         [[ $mode == bash ]] && force="_HP_TIMEOUT_BIN=''"
@@ -25,10 +25,53 @@ test_timeout_wrapper_both_paths() {
         assert_eq "rc=124" "$OUT" "$mode: timeout gives 124"
         hp_src "$force; hp_timeout 5 bash -c 'exit 7'; echo rc=\$?"
         assert_eq "rc=7" "$OUT" "$mode: exit code passes through"
-        # the watchdog must not keep a command substitution waiting
-        hp_src "$force; s=\$SECONDS; x=\$(hp_timeout 20 echo hi 2>&1); echo \"\$x \$((SECONDS - s))\""
-        assert_eq "hi 0" "$OUT" "$mode: returns as soon as the command ends"
+        hp_src "$force; { hp_timeout 5 bash -c 'kill -TERM \$\$'; echo rc=\$? >&3; } 3>&1 2>/dev/null"
+        assert_eq "rc=143" "$OUT" "$mode: a command killed by TERM (not by the timeout) is 143"
+        # the watchdog must not keep a command substitution waiting (ms, not SECONDS: a
+        # SECONDS difference flips to 1 whenever the call straddles a second boundary)
+        hp_src "$force; a=\$(hp_now_ms); x=\$(hp_timeout 20 echo hi 2>&1); echo \"\$x \$((\$(hp_now_ms) - a))\""
+        assert_match "$OUT" '^hi [0-9]+$' "$mode: output passes through"
+        ((${OUT#hi } < 5000)) || _fail "$mode: returns as soon as the command ends (took ${OUT#hi } ms)"
     done
+}
+
+# Regression: the old watchdog checked "kill -0 watchdog" right after the command died; the
+# watchdog subshell could still be alive at that moment (slow process exit on MSYS), so it
+# was cancelled and the timeout came back as 143. Hammer the pure bash path, with a command
+# that dies instantly on TERM and one that ignores the race window, many times.
+test_timeout_watchdog_always_reports_124() {
+    require_core
+    hp_src "_HP_TIMEOUT_BIN=''
+        bad=0
+        for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            hp_timeout 0.2 sleep 5; r=\$?; ((r == 124)) || { echo \"sleep run \$i: rc=\$r\"; bad=1; }
+            hp_timeout 0.2 bash -c 'trap \"exit 0\" TERM; while :; do sleep 0.05; done'; r=\$?
+            ((r == 124)) || { echo \"trap run \$i: rc=\$r\"; bad=1; }
+        done
+        hp_timeout 3 true; r=\$?; ((r == 0)) || { echo \"true: rc=\$r\"; bad=1; }
+        echo bad=\$bad"
+    assert_eq "bad=0" "$OUT" "every timeout must be 124, a normal exit 0"
+    # Deterministic reproduction of the MSYS race: a kill that lingers 0.3s after signalling
+    # keeps the watchdog alive while the caller already sees the command dead (the old code
+    # returned 143 here every time).
+    hp_src "_HP_TIMEOUT_BIN=''
+        kill() { builtin kill \"\$@\"; local r=\$?; sleep 0.3; return \$r; }
+        bad=0
+        for i in 1 2 3; do hp_timeout 0.2 sleep 5; r=\$?; ((r == 124)) || { echo \"run \$i: rc=\$r\"; bad=1; }; done
+        echo bad=\$bad"
+    assert_eq "bad=0" "$OUT" "a slow watchdog exit must not turn the timeout into 143"
+    # tests/lib.sh's own fallback (used by hp/hp_split on systems without timeout) too
+    local r bad=0 i saved=$_T_TIMEOUT_BIN
+    _T_TIMEOUT_BIN=''
+    for i in 1 2 3 4 5 6; do
+        t_timeout 0.2 sleep 5
+        r=$?
+        ((r == 124)) || { bad=1; _fail "t_timeout run $i: rc=$r"; }
+    done
+    t_timeout 5 bash -c 'exit 3'
+    assert_eq 3 "$?" "t_timeout passes the exit code through"
+    _T_TIMEOUT_BIN=$saved
+    assert_eq 0 "$bad"
 }
 
 test_tcp_check_without_timeout_tool() {
@@ -51,9 +94,29 @@ test_sha256_size_mode_helpers() {
     chmod 640 "$f"
     hp_src "hp_sha256 '$f'"
     assert_eq "$(cd "$d" && t_sha256 file.bin | cut -d' ' -f1)" "$OUT" "hp_sha256"
+    assert_match "$OUT" '^[0-9a-f]{64}$' "hp_sha256 prints only the hex digest"
+    local want=$OUT
+    # Git Bash: "<hex> *file" (binary marker); escaped names: "\<hex>  file"; upper case
+    hp_src "sha256sum() { printf '%s *%s\n' '$want' \"\$2\"; }; hp_sha256 '$f'"
+    assert_eq "$want" "$OUT" "the Git Bash '*' binary marker is stripped"
+    hp_src "sha256sum() { printf '\\\\%s  %s\n' '$want' \"\$2\"; }; hp_sha256 '$f'"
+    assert_eq "$want" "$OUT" "a leading backslash is stripped"
+    hp_src "sha256sum() { printf '%s  %s\n' '${want^^}' \"\$2\"; }; hp_sha256 '$f'"
+    assert_eq "$want" "$OUT" "the digest is lower case"
+    hp_src "sha256sum() { echo 'sha256sum: garbage'; }; hp_sha256 '$f'; echo rc=\$?"
+    assert_eq "rc=1" "$OUT" "garbage is an error, not a digest"
+    # the macOS and openssl paths give the same digest
+    if command -v shasum >/dev/null 2>&1; then
+        hp_src "hp_have() { [[ \$1 != sha256sum ]] && command -v \"\$1\" >/dev/null; }; hp_sha256 '$f'"
+        assert_eq "$want" "$OUT" "shasum path"
+    fi
+    if command -v openssl >/dev/null 2>&1; then
+        hp_src "hp_have() { [[ \$1 == openssl ]] && command -v openssl >/dev/null; }; hp_sha256 '$f'"
+        assert_eq "$want" "$OUT" "openssl path"
+    fi
     hp_src "hp_file_size '$f'"
     assert_eq 22 "$OUT" "hp_file_size"
-    if [[ "$(t_os)" != windows ]]; then
+    if [[ "$_T_OS" != windows ]]; then
         hp_src "hp_file_mode '$f'"
         assert_eq 640 "$OUT" "hp_file_mode"
         # the ls -ld fallback gives the same answer
@@ -75,12 +138,11 @@ test_now_ms_is_milliseconds() {
 
 test_realpath_and_symlinked_entrypoint() {
     require_core
-    [[ "$(t_os)" == windows ]] && skip "symlinks are copies on Git Bash by default"
     local d
     d="$(new_tmp)"
     mkdir -p "$d/bin" "$d/other"
-    ln -s "$HOSTPILOT" "$d/other/hp1"
-    ln -s ../other/hp1 "$d/bin/hostpilot"
+    { t_symlink "$HOSTPILOT" "$d/other/hp1" && t_symlink ../other/hp1 "$d/bin/hostpilot"; } ||
+        skip "cannot create a real symlink here (Git Bash makes copies without developer mode)"
     use_config "$(make_fixture)"
     OUT="$("$d/bin/hostpilot" version 2>&1)"
     assert_match "$OUT" '^hostpilot [0-9]+\.[0-9]+\.[0-9]+$' "a relative symlink chain to the entrypoint works"
@@ -112,7 +174,7 @@ test_old_bash_reexec() {
 
 test_secrets_permission_check() {
     require_core
-    [[ "$(t_os)" == windows ]] && skip "file modes are emulated on Git Bash: the check is skipped there by design"
+    [[ "$_T_OS" == windows ]] && skip "file modes are emulated on Git Bash: the check is skipped there by design"
     local d
     d="$(make_fixture)"
     use_config "$d"

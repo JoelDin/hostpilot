@@ -9,7 +9,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 REMOTE="$REPO_DIR/remote/linux"
 
 require_linux() {
-    [[ "$(t_os)" == linux ]] || skip "remote/linux scripts run on Linux hosts only"
+    [[ "$_T_OS" == linux ]] || skip "remote/linux scripts run on Linux hosts only"
 }
 
 # fake_tool NAME SCRIPT : an executable NAME in a temp bin dir put first on PATH.

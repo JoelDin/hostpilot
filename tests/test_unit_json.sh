@@ -222,6 +222,12 @@ test_backup_create_json_has_backup_data() {
     assert_file "$path"
     (cd "$(dirname "$path")" && t_sha256 "$(basename "$path")" | cmp -s - "$(basename "$path").sha256") ||
         _fail "the .sha256 sidecar must be in sha256sum format"
+    # identical on every OS: "<hex>  <name>" (never Git Bash's "<hex> *<name>"), same digest as the JSON
+    local side sum
+    side=$(<"$path.sha256")
+    sum=$(json_eval "$OUT" 'd[0]["data"]["sha256"]')
+    assert_eq "$sum  $(basename "$path")" "$side" "sidecar content"
+    assert_match "$side" '^[0-9a-f]{64}  [^ *]'
 }
 
 test_backup_list_verify_json() {

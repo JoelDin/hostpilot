@@ -271,21 +271,34 @@ hp_timeout() {
         "$_HP_TIMEOUT_BIN" "$secs" "$@"
         return
     fi
-    local pid w rc wrc
+    _hp_watchdog "$secs" "$@"
+}
+
+# _hp_watchdog SECONDS CMD...: the pure bash fallback of hp_timeout. The watchdog subshell
+# reports through its own exit status: 0 only if it fired (it sent TERM to CMD), 1 if it was
+# cancelled. Once it fires it ignores TERM, so cancelling it after CMD ends can never turn a
+# timeout into a plain "killed by TERM" (143). The caller always waits for it: no kill -0 race.
+_hp_watchdog() {
+    local secs=$1 pid w rc wrc
+    shift
     "$@" &
     pid=$!
-    (sleep "$secs" && kill -TERM "$pid") </dev/null >/dev/null 2>&1 &
+    (
+        sleep "$secs" &
+        s=$!
+        trap 'kill "$s" 2>/dev/null; exit 1' TERM
+        wait "$s"
+        trap '' TERM
+        kill -TERM "$pid" 2>/dev/null && exit 0
+        exit 1
+    ) </dev/null >/dev/null 2>&1 &
     w=$!
     wait "$pid"
     rc=$?
-    if kill -0 "$w" 2>/dev/null; then
-        kill "$w" 2>/dev/null
-        wait "$w" 2>/dev/null
-    else
-        wait "$w" 2>/dev/null
-        wrc=$?
-        ((wrc == 0)) && rc=124
-    fi
+    kill -TERM "$w" 2>/dev/null
+    wait "$w" 2>/dev/null
+    wrc=$?
+    ((wrc == 0)) && rc=124
     return "$rc"
 }
 
@@ -301,8 +314,14 @@ hp_sha256() {
     else
         return 1
     fi
-    out=${out%% *}
-    printf '%s' "${out#\\}"
+    # First field only: sha256sum may prefix it with '\' (odd file names) and Git Bash
+    # marks binary mode as "<hex> *file". Always print the bare lowercase hex digest.
+    out=${out%%[[:space:]]*}
+    out=${out#\\}
+    out=${out#\*}
+    out=${out,,}
+    [[ $out =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s' "$out"
 }
 hp_have_sha256() { hp_have sha256sum || hp_have shasum || hp_have openssl; }
 

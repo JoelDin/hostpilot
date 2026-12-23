@@ -194,7 +194,7 @@ test_ssh_255_gets_a_hint() {
 
 test_unreachable_message_says_refused() {
     require_core
-    [[ "$(t_os)" == windows ]] &&
+    [[ "$_T_OS" == windows ]] &&
         skip "Windows retries SYN on a closed loopback port, so the 1s probe may report a timeout instead"
     use_config "$(make_fixture)"
     hp run -t alpha --yes -- true
