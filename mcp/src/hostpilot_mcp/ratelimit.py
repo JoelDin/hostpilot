@@ -37,7 +37,7 @@ class RateLimiter:
         now = self.clock()
         self._expire(now)
         if len(self._events) >= self.limit:
-            wait = self.window - (now - self._events[0])
+            wait = self.window - (now - self._events[0]) if self._events else self.window
             raise ToolError(
                 f"rate limit: at most {self.limit} {what} per {self.window:.0f}s on this server; "
                 f"try again in {wait:.0f}s"

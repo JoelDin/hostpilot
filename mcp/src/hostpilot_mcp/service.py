@@ -28,7 +28,7 @@ from pydantic_core import PydanticSerializationError
 
 from hostpilot_mcp.cli_runner import CliNotFoundError, CliResult, CliRunner, CliTimeoutError
 from hostpilot_mcp.config import Settings
-from hostpilot_mcp.confirm import Confirmation, NotAsked
+from hostpilot_mcp.confirm import Confirmation, NotAsked, client_supports_elicitation
 from hostpilot_mcp.models import ActionResult, FleetResult, HostResult, Summary
 from hostpilot_mcp.ratelimit import MAX_CLI_RUNS_PER_MINUTE, MAX_WRITE_CALLS_PER_MINUTE, RateLimiter
 from hostpilot_mcp.safety import Host, Policy, TokenManager
@@ -466,6 +466,21 @@ class Hostpilot:
         self.tokens.check(tool, args, bound, token)
         asked = isinstance(confirmation, AcceptedElicitation) and not isinstance(confirmation.data, NotAsked)
         unticked = asked and isinstance(confirmation, AcceptedElicitation) and not confirmation.data.confirm
+        answered = asked or isinstance(confirmation, (DeclinedElicitation, CancelledElicitation))
+        if not answered and self.confirm_dialog and ctx is not None and client_supports_elicitation(ctx):
+            # Fail closed: the dialog is on and the client can show it, but it was not shown for this
+            # call (the resolver skips it while the write rate limit is full). Never run unasked.
+            raise ToolError(
+                "Nothing was executed: the confirmation dialog could not be shown for this call because the "
+                "server's rate limit for state-changing calls was reached. The confirmation_token is still "
+                "valid until it expires: wait a minute, then repeat the same call."
+            )
+        if not self.cli_rate.available():
+            # Checked before the token is used, so a confirmed plan is not wasted on the rate limit.
+            raise ToolError(
+                "Nothing was executed: the server's rate limit for hostpilot commands was reached. The "
+                "confirmation_token is still valid until it expires: wait a minute, then repeat the same call."
+            )
         self.tokens.consume(tool, args, bound, token)
         if isinstance(confirmation, DeclinedElicitation) or unticked:
             log.info("%s: the user declined the confirmation dialog", tool)

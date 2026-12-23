@@ -359,3 +359,17 @@ def test_backup_paths_refused(paths: str, needle: str) -> None:
     """Review 2, m5."""
     with pytest.raises(ToolError, match=needle):
         validate_backup_paths(paths)
+
+
+@pytest.mark.parametrize(
+    "dest", ["C:\\restore\\backup~2024-12", "C:\\restore\\release~candidate", "D:\\a~b\\x"]
+)
+def test_windows_tilde_in_long_names_ok(dest: str) -> None:
+    """Review 3 (p1): only names shaped like an 8.3 alias are refused, not every name with ~."""
+    assert not normalize_destination(dest, windows=True).is_root
+
+
+@pytest.mark.parametrize("dest", ["C:\\PROGRA~1\\x", "C:\\restore\\DOCUM~12.TXT", "C:\\x\\v1~2"])
+def test_windows_short_names_still_refused(dest: str) -> None:
+    with pytest.raises(ToolError, match=r"8\.3 short names"):
+        normalize_destination(dest, windows=True)

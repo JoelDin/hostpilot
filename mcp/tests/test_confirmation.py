@@ -578,3 +578,66 @@ async def test_create_backup_plan_states_retention(
     async with Client(server) as c:
         r = await c.call_tool("create_backup", {"targets": "web01"})
     assert expected in r.structured_content["message"], r.structured_content["message"]
+
+
+class _FullForResolverOnly:
+    """A write limiter that looks full when the resolver asks (available) but lets the tool body
+    through (acquire): the window review 3 (B3) hit when a slot freed between the two."""
+
+    def __init__(self) -> None:
+        self.full = True
+
+    def available(self) -> bool:
+        return not self.full
+
+    def acquire(self, what: str) -> None:
+        return None
+
+
+async def test_skipped_dialog_never_runs_the_action(make_server: Factory, fake_log: FakeLog) -> None:
+    """Review 3 (B3): if the dialog is on and the client supports it but it was not shown, the
+    call fails closed, nothing runs, and the token stays valid for a proper retry."""
+    server, hp = make_server(allow_write=True)
+    callback, asked = _elicitation("decline")
+    async with Client(server, elicitation_callback=callback) as c:  # type: ignore[arg-type]
+        token = (await c.call_tool("reboot_hosts", {"targets": "web02"})).structured_content[
+            "confirmation_token"
+        ]
+        limiter = _FullForResolverOnly()
+        hp.write_rate = limiter  # type: ignore[assignment]
+        r = await c.call_tool("reboot_hosts", {"targets": "web02", "confirmation_token": token})
+        assert r.is_error and "could not be shown" in text_of(r)
+        assert asked == [] and executed(fake_log, "reboot") == []
+        limiter.full = False  # the retry shows the dialog; the user declines it
+        r = await c.call_tool("reboot_hosts", {"targets": "web02", "confirmation_token": token})
+    assert r.structured_content["status"] == "cancelled" and len(asked) == 1
+    assert executed(fake_log, "reboot") == []
+
+
+async def test_cli_rate_limit_does_not_burn_the_token(make_server: Factory, fake_log: FakeLog) -> None:
+    """Review 3 (m1): the CLI-run limit is checked before the token is used up."""
+    server, hp = make_server(allow_write=True, confirm_dialog=False)
+    async with Client(server) as c:
+        token = (await c.call_tool("reboot_hosts", {"targets": "web02"})).structured_content[
+            "confirmation_token"
+        ]
+        saved, limiter = hp.cli_rate, _FullForResolverOnly()
+        hp.cli_rate = limiter  # type: ignore[assignment]  # full at the pre-check, as if a burst just used it
+        r = await c.call_tool("reboot_hosts", {"targets": "web02", "confirmation_token": token})
+        assert r.is_error and "rate limit" in text_of(r)
+        hp.cli_rate = saved
+        r = await c.call_tool("reboot_hosts", {"targets": "web02", "confirmation_token": token})
+    assert r.structured_content["status"] == "executed"
+    assert executed(fake_log, "reboot") == [["reboot", "-t", "web02", "--yes", "--json"]]
+
+
+async def test_explicit_null_means_default(make_server: Factory, fake_log: FakeLog) -> None:
+    """Review 3 (m3): clients that send `null` for optional arguments they left out still work;
+    unknown arguments are still refused even when null."""
+    server, _ = make_server()
+    async with Client(server) as c:
+        r = await c.call_tool("get_logs", {"targets": "web01", "lines": None, "errors_only": None})
+        assert not r.is_error, text_of(r)
+        assert r.structured_content["hosts"][0]["host"] == "web01"
+        r = await c.call_tool("get_metrics", {"targets": "web01", "metric": "cpu", "bogus": None})
+        assert r.is_error and "bogus" in text_of(r)

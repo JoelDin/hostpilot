@@ -10,7 +10,7 @@ from typing import Any, TypeVar
 
 from mcp.server import MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 from pydantic_core import PydanticSerializationError
 
 from hostpilot_mcp.sanitize import utf8_safe
@@ -50,26 +50,41 @@ def encodable(result: Any) -> Any:
     return utf8_safe(result)
 
 
-def _forbid_extra_arguments(server: MCPServer, name: str) -> None:
-    """Make unknown arguments a validation error instead of silently ignoring them.
+def _nulls_mean_default(cls: type[BaseModel], data: Any) -> Any:
+    """``"lines": null`` for an optional argument means "use the default" (several clients send
+    explicit nulls for arguments the model left out)."""
+    if not isinstance(data, dict):
+        return data
+    fields = cls.model_fields
+    return {k: v for k, v in data.items() if not (v is None and k in fields and not fields[k].is_required())}
+
+
+def _strict_arguments(server: MCPServer, name: str) -> None:
+    """Unknown arguments become a validation error instead of being silently ignored, and an
+    explicit null for an optional argument means its default.
 
     Only validation changes: the published inputSchema stays as generated (no
     ``additionalProperties``), so clients with strict schema subsets (Gemini) keep working.
+    This reaches into SDK internals (there is no public accessor in 2.x), so any surprise there
+    only logs a warning: the server must always start.
     """
-    registered = server._tool_manager.get_tool(name)  # SDK 2.x: no public accessor for the Tool
-    if registered is None:  # pragma: no cover - registration just happened
-        return
-    meta = registered.fn_metadata
-    base = meta.arg_model
-    strict = type(
-        base.__name__,
-        (base,),
-        {
-            "model_config": ConfigDict(**{**base.model_config, "extra": "forbid"}),
-            "__module__": base.__module__,
-        },
-    )
-    meta.arg_model = strict
+    try:
+        registered = server._tool_manager.get_tool(name)
+        meta = registered.fn_metadata  # type: ignore[union-attr]
+        base = meta.arg_model
+        meta.arg_model = type(
+            base.__name__,
+            (base,),
+            {
+                "model_config": ConfigDict(**{**base.model_config, "extra": "forbid"}),
+                "__module__": base.__module__,
+                "_nulls_mean_default": model_validator(mode="before")(classmethod(_nulls_mean_default)),  # pyright: ignore[reportArgumentType]
+            },
+        )
+    except Exception:  # pragma: no cover - only with an incompatible SDK
+        log.warning(
+            "could not make %s's arguments strict (unexpected MCP SDK internals)", name, exc_info=True
+        )
 
 
 def tool(server: MCPServer, title: str, annotations: ToolAnnotations) -> Callable[[F], F]:
@@ -84,7 +99,7 @@ def tool(server: MCPServer, title: str, annotations: ToolAnnotations) -> Callabl
         server.add_tool(
             safe, name=fn.__name__, title=title, description=reflow(fn.__doc__), annotations=annotations
         )
-        _forbid_extra_arguments(server, fn.__name__)
+        _strict_arguments(server, fn.__name__)
         return fn
 
     return decorator

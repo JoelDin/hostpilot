@@ -338,7 +338,9 @@ _DEST_BAD_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 # After the drive: ':' (NTFS alternate data streams such as C:\Windows::$INDEX_ALLOCATION) and the
 # characters Windows forbids in names (or treats as wildcards).
 _WINDOWS_BAD_CHARS = re.compile(r'[:<>"|?*]')
-_WINDOWS_SHORT_NAME = re.compile(r"~\d")  # 8.3 aliases such as PROGRA~1
+# Names shaped like an 8.3 alias (PROGRA~1, DOCUM~12.TXT): they may stand for a different long
+# name, such as a system folder. Longer names that merely contain "~" are fine.
+_WINDOWS_SHORT_NAME = re.compile(r"[^~.]{1,6}~\d{1,6}(\.[^.]{0,3})?")
 _WINDOWS_RESERVED = frozenset(
     {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
     | {f"{dev}{n}" for dev in ("COM", "LPT") for n in [*"123456789", "\u00b9", "\u00b2", "\u00b3"]}
@@ -397,7 +399,7 @@ def normalize_destination(dest: str, windows: bool) -> Destination:
         if not parts:
             return Destination(f"{drive}:\\", True)
         for p in parts:
-            if _WINDOWS_SHORT_NAME.search(p):
+            if len(p.split(".")[0]) <= 8 and _WINDOWS_SHORT_NAME.fullmatch(p):
                 raise ToolError(
                     f"destination {raw!r}: 8.3 short names (like PROGRA~1) are not allowed; use long names"
                 )
